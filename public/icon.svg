@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="ANKITA AI Assistant">
+  <defs>
+    <radialGradient id="bg" cx="35%" cy="28%" r="80%">
+      <stop offset="0%" stop-color="#1A7A8F"/>
+      <stop offset="52%" stop-color="#0C4554"/>
+      <stop offset="100%" stop-color="#071921"/>
+    </radialGradient>
+    <linearGradient id="glass" x1="20%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#F2FEFF"/>
+      <stop offset="48%" stop-color="#8DE6ED" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#1D7E91" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#6EE7F0" stop-opacity="0.3"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <circle cx="256" cy="256" r="158" fill="none" stroke="#8DE6ED" stroke-opacity="0.18" stroke-width="6"/>
+  <!-- Sculpted harmonic 4-point star -->
+  <path d="M256 96 L296 216 L416 256 L296 296 L256 416 L216 296 L96 256 L216 216 Z" fill="url(#glass)" fill-opacity="0.35" stroke="url(#rim)" stroke-width="3"/>
+  <!-- Intertwined geometric A prism -->
+  <path d="M256 132 L348 352 Q356 370 338 370 L300 370 Q288 370 282 356 L256 292 L230 356 Q224 370 212 370 L174 370 Q156 370 164 352 Z M256 214 L236 268 L276 268 Z" fill="url(#glass)" stroke="url(#rim)" stroke-width="3"/>
+  <!-- Subtle orbital light arc -->
+  <path d="M168 294 C216 338, 304 330, 344 260" fill="none" stroke="#E6FDFE" stroke-width="10" stroke-linecap="round" stroke-opacity="0.78"/>
+</svg>

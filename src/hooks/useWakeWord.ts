@@ -1,0 +1,338 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  isSpeechRecognitionSupported,
+  matchWakeWord,
+  playWakeChime,
+} from "../lib/wakeWord";
+
+interface SpeechRecAlt {
+  transcript: string;
+}
+
+interface SpeechRecResult {
+  0: SpeechRecAlt;
+  isFinal: boolean;
+  length: number;
+}
+
+interface SpeechRecEvent {
+  resultIndex?: number;
+  results: ArrayLike<SpeechRecResult>;
+}
+
+interface SpeechRecErrorEvent {
+  error?: string;
+}
+
+interface SpeechRecLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+  onresult: ((ev: SpeechRecEvent) => void) | null;
+  onerror: ((ev: SpeechRecErrorEvent) => void) | null;
+  onend: (() => void) | null;
+}
+
+interface WakeLockSentinelLike {
+  release: () => Promise<void>;
+}
+
+interface UseWakeWordOptions {
+  enabled: boolean;
+  paused: boolean;
+  lang: string;
+  onWakeCommand: (command: string) => void;
+  onWakeArmedChange?: (armed: boolean, partialText: string) => void;
+  onPermissionDenied?: (message: string) => void;
+}
+
+/**
+ * Continuous, hands-free wake-word listener for "Ankita" / "Hey Ankita" / "अंकिता".
+ * Automatically restarts on browser silence timeouts and pauses while Ankita is speaking
+ * or Live Voice is active so she never triggers herself.
+ */
+export function useWakeWord({
+  enabled,
+  paused,
+  lang,
+  onWakeCommand,
+  onWakeArmedChange,
+  onPermissionDenied,
+}: UseWakeWordOptions) {
+  const [supported] = useState(() => isSpeechRecognitionSupported());
+  const [listening, setListening] = useState(false);
+  const [armed, setArmed] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const recognitionRef = useRef<SpeechRecLike | null>(null);
+  const restartTimerRef = useRef<number | null>(null);
+  const armedTimerRef = useRef<number | null>(null);
+  const armedRef = useRef(false);
+  const shouldRunRef = useRef(false);
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
+  const lastTriggerAtRef = useRef(0);
+
+  const onWakeCommandRef = useRef(onWakeCommand);
+  const onWakeArmedChangeRef = useRef(onWakeArmedChange);
+  const onPermissionDeniedRef = useRef(onPermissionDenied);
+
+  useEffect(() => {
+    onWakeCommandRef.current = onWakeCommand;
+  }, [onWakeCommand]);
+
+  useEffect(() => {
+    onWakeArmedChangeRef.current = onWakeArmedChange;
+  }, [onWakeArmedChange]);
+
+  useEffect(() => {
+    onPermissionDeniedRef.current = onPermissionDenied;
+  }, [onPermissionDenied]);
+
+  const clearArmed = useCallback(() => {
+    if (armedTimerRef.current) {
+      window.clearTimeout(armedTimerRef.current);
+      armedTimerRef.current = null;
+    }
+    if (armedRef.current) {
+      armedRef.current = false;
+      setArmed(false);
+      onWakeArmedChangeRef.current?.(false, "");
+    }
+  }, []);
+
+  const armFollowUp = useCallback(
+    (partial = "") => {
+      if (armedTimerRef.current) window.clearTimeout(armedTimerRef.current);
+      armedRef.current = true;
+      setArmed(true);
+      onWakeArmedChangeRef.current?.(true, partial);
+      armedTimerRef.current = window.setTimeout(() => {
+        clearArmed();
+      }, 8000);
+    },
+    [clearArmed]
+  );
+
+  const releaseWakeLock = useCallback(() => {
+    const lock = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (lock) {
+      void lock.release().catch(() => undefined);
+    }
+  }, []);
+
+  const requestWakeLock = useCallback(async () => {
+    try {
+      const nav = navigator as unknown as {
+        wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinelLike> };
+      };
+      if (!nav.wakeLock || wakeLockRef.current) return;
+      wakeLockRef.current = await nav.wakeLock.request("screen");
+    } catch {
+      // Optional enhancement; ignore on unsupported browsers or low battery
+    }
+  }, []);
+
+  const stopRecognizer = useCallback(() => {
+    if (restartTimerRef.current) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        rec.abort();
+      } catch {
+        // Ignore already-stopped errors
+      }
+    }
+    setListening(false);
+  }, []);
+
+  const startRecognizer = useCallback(() => {
+    if (!supported || !shouldRunRef.current) return;
+    if (recognitionRef.current) return;
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecLike;
+      webkitSpeechRecognition?: new () => SpeechRecLike;
+    };
+    const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!Ctor) return;
+
+    try {
+      const rec = new Ctor();
+      rec.lang = lang;
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+
+      rec.onresult = (event) => {
+        const startIdx = event.resultIndex ?? 0;
+        let finalText = "";
+        let interimText = "";
+
+        for (let i = startIdx; i < event.results.length; i++) {
+          const result = event.results[i];
+          const piece = result?.[0]?.transcript || "";
+          if (result?.isFinal) {
+            finalText += ` ${piece}`;
+          } else {
+            interimText += ` ${piece}`;
+          }
+        }
+
+        const cleanFinal = finalText.trim();
+        const cleanInterim = interimText.trim();
+
+        // If already armed after saying "Ankita", capture the follow-up command
+        if (armedRef.current) {
+          if (cleanFinal) {
+            const stripped = matchWakeWord(cleanFinal);
+            const commandToSend = stripped.triggered
+              ? stripped.command || ""
+              : cleanFinal;
+            if (commandToSend) {
+              lastTriggerAtRef.current = Date.now();
+              clearArmed();
+              onWakeCommandRef.current(commandToSend);
+            }
+          } else if (cleanInterim) {
+            onWakeArmedChangeRef.current?.(true, cleanInterim);
+          }
+          return;
+        }
+
+        // Check for wake word in final or interim transcript
+        const combined = cleanFinal || cleanInterim;
+        if (!combined) return;
+
+        const match = matchWakeWord(combined);
+        if (!match.triggered) return;
+
+        const now = Date.now();
+        if (now - lastTriggerAtRef.current < 1600) return;
+
+        if (match.command && cleanFinal) {
+          // User said "Ankita <full command>" in one breath
+          lastTriggerAtRef.current = now;
+          playWakeChime();
+          clearArmed();
+          onWakeCommandRef.current(match.command);
+        } else if (match.command && cleanInterim.length > 0) {
+          // Still speaking after "Ankita..." — show live preview while waiting for final
+          playWakeChime();
+          lastTriggerAtRef.current = now;
+          armFollowUp(match.command);
+        } else if (cleanFinal) {
+          // Bare "Ankita" / "Hey Ankita" — chime & listen for follow-up question
+          lastTriggerAtRef.current = now;
+          playWakeChime();
+          armFollowUp("");
+        }
+      };
+
+      rec.onerror = (ev) => {
+        const errCode = ev?.error || "";
+        if (errCode === "not-allowed" || errCode === "service-not-allowed") {
+          shouldRunRef.current = false;
+          const msg =
+            "Microphone permission blocked. Allow mic access in your browser to use 'Ankita' wake word.";
+          setError(msg);
+          clearArmed();
+          stopRecognizer();
+          releaseWakeLock();
+          onPermissionDeniedRef.current?.(msg);
+        } else if (errCode === "audio-capture") {
+          shouldRunRef.current = false;
+          const msg = "No microphone detected on this device.";
+          setError(msg);
+          clearArmed();
+          stopRecognizer();
+          releaseWakeLock();
+          onPermissionDeniedRef.current?.(msg);
+        }
+      };
+
+      rec.onend = () => {
+        recognitionRef.current = null;
+        setListening(false);
+        if (shouldRunRef.current) {
+          restartTimerRef.current = window.setTimeout(() => {
+            restartTimerRef.current = null;
+            startRecognizer();
+          }, 350);
+        }
+      };
+
+      recognitionRef.current = rec;
+      setError(null);
+      rec.start();
+      setListening(true);
+    } catch {
+      recognitionRef.current = null;
+      setListening(false);
+    }
+  }, [supported, lang, clearArmed, armFollowUp, stopRecognizer, releaseWakeLock]);
+
+  useEffect(() => {
+    const active = enabled && !paused && supported;
+    shouldRunRef.current = active;
+
+    if (active) {
+      startRecognizer();
+      void requestWakeLock();
+    } else {
+      clearArmed();
+      stopRecognizer();
+      if (!enabled) releaseWakeLock();
+    }
+
+    return () => {
+      shouldRunRef.current = false;
+      stopRecognizer();
+    };
+  }, [
+    enabled,
+    paused,
+    supported,
+    startRecognizer,
+    stopRecognizer,
+    clearArmed,
+    requestWakeLock,
+    releaseWakeLock,
+  ]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible" && enabled && !paused) {
+        void requestWakeLock();
+        if (!recognitionRef.current) {
+          shouldRunRef.current = true;
+          startRecognizer();
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      releaseWakeLock();
+    };
+  }, [enabled, paused, requestWakeLock, releaseWakeLock, startRecognizer]);
+
+  return {
+    supported,
+    listening,
+    armed,
+    error,
+    cancelArmed: clearArmed,
+  };
+}

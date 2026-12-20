@@ -1,0 +1,6 @@
+{
+  "name": "ANKITA",
+  "description": "Hands-free multi-agent AI workspace with live voice, screen understanding, document AI, web research, intelligent automation, real device reports, and privacy controls.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

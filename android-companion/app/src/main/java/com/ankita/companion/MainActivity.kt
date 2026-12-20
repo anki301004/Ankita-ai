@@ -1,0 +1,729 @@
+package com.ankita.companion
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Swipe
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+private val AmoledBg = Color(0xFF05070D)
+private val SurfaceCard = Color(0xFF0B101B)
+private val SurfaceSubtle = Color(0xFF121A2B)
+private val BorderHairline = Color(0xFF1E2940)
+private val CyanAccent = Color(0xFF22D3EE)
+private val PurpleAccent = Color(0xFFA855F7)
+private val TextPrimary = Color(0xFFEDF2FA)
+private val TextSecondary = Color(0xFF94A3B8)
+private val SuccessGreen = Color(0xFF10B981)
+private val WarnAmber = Color(0xFFF59E0B)
+
+private val AnkitaDarkColors = darkColorScheme(
+    primary = CyanAccent,
+    onPrimary = AmoledBg,
+    secondary = PurpleAccent,
+    background = AmoledBg,
+    surface = SurfaceCard,
+    onBackground = TextPrimary,
+    onSurface = TextPrimary,
+    outline = BorderHairline
+)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            MaterialTheme(colorScheme = AnkitaDarkColors) {
+                GestureCompanionScreen()
+            }
+        }
+    }
+}
+
+@Composable
+private fun GestureCompanionScreen() {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val scrollState = rememberScrollState()
+
+    var isSettingEnabled by remember {
+        mutableStateOf(AccessibilityStatusHelper.isServiceEnabled(context))
+    }
+    val isConnected by GestureAccessibilityService.isConnected.collectAsState()
+    val screenSize by GestureAccessibilityService.screenSizePx.collectAsState()
+    val activePackage by GestureAccessibilityService.activePackageName.collectAsState()
+    val logs by GestureAccessibilityService.gestureLogs.collectAsState()
+
+    // Delay switch so users can switch apps or move away before a test gesture fires
+    var delayBeforeRun by remember { mutableStateOf(false) }
+    var countdownText by remember { mutableStateOf<String?>(null) }
+
+    // Default coordinate inputs centered to the real device screen
+    var tapX by remember(screenSize) { mutableStateOf((screenSize.first / 2).toString()) }
+    var tapY by remember(screenSize) { mutableStateOf((screenSize.second / 2).toString()) }
+
+    var startX by remember(screenSize) { mutableStateOf((screenSize.first / 2).toString()) }
+    var startY by remember(screenSize) { mutableStateOf((screenSize.second * 0.72f).toInt().toString()) }
+    var endX by remember(screenSize) { mutableStateOf((screenSize.first / 2).toString()) }
+    var endY by remember(screenSize) { mutableStateOf((screenSize.second * 0.28f).toInt().toString()) }
+    var durationMs by remember { mutableStateOf("350") }
+
+    var testPadTaps by remember { mutableIntStateOf(0) }
+
+    // Live Voice Bridge state
+    val bridgeClient = remember(scope) { CompanionBridgeClient(scope) }
+    val bridgeRunning by bridgeClient.isRunning.collectAsState()
+    val bridgeStatus by bridgeClient.statusText.collectAsState()
+    var bridgeUrl by remember { mutableStateOf("https://") }
+    var bridgePairCode by remember { mutableStateOf("") }
+    var quickActionText by remember { mutableStateOf("") }
+
+    DisposableEffect(bridgeClient) {
+        onDispose { bridgeClient.stop() }
+    }
+
+    // Refresh service enabled state every time user returns from Android Accessibility Settings
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isSettingEnabled = AccessibilityStatusHelper.isServiceEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun runWithOptionalDelay(actionLabel: String, block: (GestureAccessibilityService) -> Unit) {
+        val service = GestureAccessibilityService.instance
+        if (service == null || !isConnected) {
+            GestureAccessibilityService.emitLog(
+                "✕ Cannot run $actionLabel: Accessibility Service is not connected."
+            )
+            return
+        }
+        if (!delayBeforeRun) {
+            block(service)
+            return
+        }
+        scope.launch {
+            for (sec in 2 downTo 1) {
+                countdownText = "Running $actionLabel in ${sec}s..."
+                delay(1000L)
+            }
+            countdownText = null
+            GestureAccessibilityService.instance?.let(block)
+        }
+    }
+
+    Scaffold(
+        containerColor = AmoledBg
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(scrollState)
+                .padding(horizontal = 16.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Header
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "Ankita Gesture Companion",
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                Text(
+                    text = "Native Android AccessibilityService controller for programmatic tap, swipe, and scroll gestures.",
+                    fontSize = 13.sp,
+                    color = TextSecondary
+                )
+            }
+
+            // 1. Live Service Status Card
+            val serviceActive = isSettingEnabled && isConnected
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = BorderStroke(
+                    1.dp,
+                    if (serviceActive) SuccessGreen.copy(alpha = 0.6f) else WarnAmber.copy(alpha = 0.5f)
+                ),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (serviceActive) SuccessGreen.copy(alpha = 0.16f)
+                                    else WarnAmber.copy(alpha = 0.16f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (serviceActive) Icons.Default.CheckCircle else Icons.Default.ErrorOutline,
+                                contentDescription = null,
+                                tint = if (serviceActive) SuccessGreen else WarnAmber
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when {
+                                    serviceActive -> "Service Enabled & Connected"
+                                    isSettingEnabled -> "Enabled (waiting for system bind)"
+                                    else -> "Accessibility Service Disabled"
+                                },
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Screen: ${screenSize.first}×${screenSize.second}px" +
+                                    (activePackage?.let { " · Active: $it" } ?: ""),
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = { AccessibilityStatusHelper.openAccessibilitySettings(context) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CyanAccent,
+                            contentColor = AmoledBg
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (serviceActive) "Open Accessibility Settings" else "Enable in Accessibility Settings",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            // Live Voice Bridge Pairing Card (connects Ankita Talk Live -> this phone)
+            SectionCard(title = "Pair with Ankita Talk Live") {
+                Text(
+                    text = "Status: $bridgeStatus",
+                    fontSize = 12.sp,
+                    color = if (bridgeStatus.startsWith("Live Connected")) SuccessGreen else TextSecondary
+                )
+                OutlinedTextField(
+                    value = bridgeUrl,
+                    onValueChange = { bridgeUrl = it },
+                    label = { Text("Ankita App URL (https://...)", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CyanAccent,
+                        unfocusedBorderColor = BorderHairline,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedLabelColor = CyanAccent,
+                        unfocusedLabelColor = TextSecondary
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = bridgePairCode,
+                    onValueChange = { bridgePairCode = it.uppercase().take(12) },
+                    label = { Text("Pair Code (from Talk Live)", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CyanAccent,
+                        unfocusedBorderColor = BorderHairline,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedLabelColor = CyanAccent,
+                        unfocusedLabelColor = TextSecondary
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        if (bridgeRunning) bridgeClient.stop()
+                        else bridgeClient.start(bridgeUrl, bridgePairCode)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (bridgeRunning) Color(0xFFEF4444) else PurpleAccent,
+                        contentColor = TextPrimary
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (bridgeRunning) "Disconnect Live Bridge" else "Connect Live Voice Control",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            // Quick Write / Search / Click-by-Text Tester
+            SectionCard(title = "Write, Search & Tap by Text") {
+                OutlinedTextField(
+                    value = quickActionText,
+                    onValueChange = { quickActionText = it },
+                    label = { Text("Text, search query, or button label", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CyanAccent,
+                        unfocusedBorderColor = BorderHairline,
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedLabelColor = CyanAccent,
+                        unfocusedLabelColor = TextSecondary
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            runWithOptionalDelay("typeText") { it.typeText(quickActionText, submitSearch = false) }
+                        },
+                        enabled = serviceActive && quickActionText.isNotBlank(),
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Write", color = TextPrimary) }
+                    OutlinedButton(
+                        onClick = {
+                            runWithOptionalDelay("search") { it.searchOnScreen(quickActionText) }
+                        },
+                        enabled = serviceActive && quickActionText.isNotBlank(),
+                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Search", color = CyanAccent) }
+                    OutlinedButton(
+                        onClick = {
+                            runWithOptionalDelay("clickText") { it.clickNodeByText(quickActionText) }
+                        },
+                        enabled = serviceActive && quickActionText.isNotBlank(),
+                        border = BorderStroke(1.dp, PurpleAccent.copy(alpha = 0.6f)),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Tap Text", color = PurpleAccent) }
+                }
+            }
+
+            // Delay Toggle + Countdown
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                border = BorderStroke(1.dp, BorderHairline),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "2-Second Dispatch Delay",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = countdownText ?: "Lets you switch apps before a gesture fires.",
+                            fontSize = 12.sp,
+                            color = if (countdownText != null) CyanAccent else TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = delayBeforeRun,
+                        onCheckedChange = { delayBeforeRun = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = AmoledBg, checkedTrackColor = CyanAccent)
+                    )
+                }
+            }
+
+            // 2. Quick Scroll & Global Navigation Triggers
+            SectionCard(title = "Quick Scroll & Navigation") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = { runWithOptionalDelay("scrollDown") { it.scrollDown() } },
+                        enabled = serviceActive,
+                        colors = ButtonDefaults.buttonColors(containerColor = SurfaceSubtle, contentColor = CyanAccent),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Scroll Down")
+                    }
+                    Button(
+                        onClick = { runWithOptionalDelay("scrollUp") { it.scrollUp() } },
+                        enabled = serviceActive,
+                        colors = ButtonDefaults.buttonColors(containerColor = SurfaceSubtle, contentColor = CyanAccent),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.ArrowUpward, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Scroll Up")
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { runWithOptionalDelay("Back") { it.performBack() } },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Back", color = TextPrimary) }
+                    OutlinedButton(
+                        onClick = { runWithOptionalDelay("Home") { it.performHome() } },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Home", color = TextPrimary) }
+                    OutlinedButton(
+                        onClick = { runWithOptionalDelay("Recents") { it.performRecents() } },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Recents", color = TextPrimary) }
+                }
+            }
+
+            // 3. Coordinate Tap Tester
+            SectionCard(title = "Tap & Long Press (px)") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    NumberField("X", tapX, { tapX = it }, Modifier.weight(1f))
+                    NumberField("Y", tapY, { tapY = it }, Modifier.weight(1f))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            val x = tapX.toFloatOrNull() ?: return@Button
+                            val y = tapY.toFloatOrNull() ?: return@Button
+                            runWithOptionalDelay("tap") { it.tap(x, y) }
+                        },
+                        enabled = serviceActive,
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = AmoledBg),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.TouchApp, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Tap", fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val x = tapX.toFloatOrNull() ?: return@OutlinedButton
+                            val y = tapY.toFloatOrNull() ?: return@OutlinedButton
+                            runWithOptionalDelay("longPress") { it.longPress(x, y) }
+                        },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, PurpleAccent.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Long Press", color = PurpleAccent)
+                    }
+                }
+            }
+
+            // 4. Custom Swipe Tester
+            SectionCard(title = "Custom Swipe (px & ms)") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    NumberField("Start X", startX, { startX = it }, Modifier.weight(1f))
+                    NumberField("Start Y", startY, { startY = it }, Modifier.weight(1f))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    NumberField("End X", endX, { endX = it }, Modifier.weight(1f))
+                    NumberField("End Y", endY, { endY = it }, Modifier.weight(1f))
+                }
+                NumberField("Duration (ms)", durationMs, { durationMs = it }, Modifier.fillMaxWidth())
+                Button(
+                    onClick = {
+                        val sx = startX.toFloatOrNull() ?: return@Button
+                        val sy = startY.toFloatOrNull() ?: return@Button
+                        val ex = endX.toFloatOrNull() ?: return@Button
+                        val ey = endY.toFloatOrNull() ?: return@Button
+                        val dur = durationMs.toLongOrNull() ?: 350L
+                        runWithOptionalDelay("swipe") { it.swipe(sx, sy, ex, ey, dur) }
+                    },
+                    enabled = serviceActive,
+                    colors = ButtonDefaults.buttonColors(containerColor = PurpleAccent, contentColor = TextPrimary),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Swipe, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Dispatch Swipe", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            // 5. Built-in Tap & Scroll Verification Pad
+            SectionCard(title = "Built-in Test Target") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(84.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(SurfaceSubtle)
+                        .clickable { testPadTaps++ },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "Tap Counter: $testPadTaps",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = CyanAccent
+                        )
+                        Text(
+                            text = "Aim a tap gesture here or tap manually to verify.",
+                            fontSize = 12.sp,
+                            color = TextSecondary
+                        )
+                    }
+                }
+                Text(
+                    text = "Scrollable check items below let you visually confirm Scroll Down & Scroll Up:",
+                    fontSize = 12.sp,
+                    color = TextSecondary
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (i in 1..6) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(SurfaceSubtle)
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = "Scroll Target Row #$i",
+                                fontSize = 13.sp,
+                                color = TextPrimary
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 6. Real GestureResultCallback Log
+            SectionCard(
+                title = "Dispatch Result Log (${logs.size})",
+                trailing = {
+                    if (logs.isNotEmpty()) {
+                        IconButton(onClick = { GestureAccessibilityService.clearLogs() }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Clear logs", tint = TextSecondary)
+                        }
+                    }
+                }
+            ) {
+                if (logs.isEmpty()) {
+                    Text(
+                        text = "No gesture events yet. Enable the service and trigger a test above.",
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        logs.forEach { entry ->
+                            Text(
+                                text = entry,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = when {
+                                    entry.contains("✓") -> SuccessGreen
+                                    entry.contains("✕") -> Color(0xFFF87171)
+                                    entry.contains("⚠") -> WarnAmber
+                                    else -> TextSecondary
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 7. Security & Caveats Note
+            SectionCard(title = "Android Security & Caveats") {
+                Text(
+                    text = "• Manual consent required: Android never allows apps to enable an AccessibilityService silently.\n" +
+                        "• Android 13+ sideloading: If the toggle is greyed out as \"Restricted setting\", open App Info → ⋮ → Allow restricted settings.\n" +
+                        "• Restricted surfaces: Gestures cannot interact with lock screens, FLAG_SECURE banking/password windows, permission dialogs, or protected SystemUI areas.\n" +
+                        "• Overlays & conflicts: System overlays or active touch interactions can cause onCancelled().",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = TextSecondary
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun SectionCard(
+    title: String,
+    trailing: (@Composable () -> Unit)? = null,
+    content: @Composable () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+        border = BorderStroke(1.dp, BorderHairline),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = title,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                trailing?.invoke()
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun NumberField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { next ->
+            if (next.isEmpty() || next.all { it.isDigit() || it == '.' }) {
+                onValueChange(next)
+            }
+        },
+        label = { Text(label, fontSize = 12.sp) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = CyanAccent,
+            unfocusedBorderColor = BorderHairline,
+            focusedTextColor = TextPrimary,
+            unfocusedTextColor = TextPrimary,
+            focusedLabelColor = CyanAccent,
+            unfocusedLabelColor = TextSecondary
+        ),
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier
+    )
+}

@@ -1,0 +1,47 @@
+{
+  "id": "/",
+  "name": "ANKITA — Personal AI Assistant",
+  "short_name": "ANKITA",
+  "description": "Hands-free multi-agent AI assistant with wake-word activation, live voice, web search, and offline tools for any device.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#0F5C6E",
+  "background_color": "#0D1117",
+  "categories": ["productivity", "education", "utilities"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Hey Ankita (Voice)",
+      "short_name": "Voice",
+      "description": "Open Ankita ready to listen hands-free",
+      "url": "/?voice=1"
+    },
+    {
+      "name": "New Chat",
+      "short_name": "Chat",
+      "description": "Start a new conversation with Ankita",
+      "url": "/"
+    }
+  ]
+}

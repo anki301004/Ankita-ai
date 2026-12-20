@@ -23,6 +23,7 @@ import {
   Phone,
   Play,
   RotateCcw,
+  Settings,
   Shield,
   Sun,
   User,
@@ -31,17 +32,19 @@ import {
 } from "lucide-react";
 import { AgentsConsoleView } from "./components/AgentsConsoleView";
 import { ChatView } from "./components/ChatView";
+import { CustomizeModal } from "./components/CustomizeModal";
 import { DashboardView } from "./components/DashboardView";
-import { DocsResearchView } from "./components/DocsResearchView";
 import { EvolutionModal, type EvolutionTab } from "./components/EvolutionModal";
 import { FloatingAssistant } from "./components/FloatingAssistant";
 import { HistoryMemoryModal } from "./components/HistoryMemoryModal";
+import { ImageGenerateModal } from "./components/ImageGenerateModal";
 import { MasterReportView } from "./components/MasterReportView";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import { ProfileModal } from "./components/ProfileModal";
 import { PWAInstallButton } from "./components/PWAInstallButton";
 import { RevisionView } from "./components/RevisionView";
 import { SecurityPrivacyView } from "./components/SecurityPrivacyView";
+import { SettingsView } from "./components/SettingsView";
 import { TimetableView } from "./components/TimetableView";
 import { ToolsView } from "./components/ToolsView";
 import { VisionControlView } from "./components/VisionControlView";
@@ -62,6 +65,13 @@ import {
   suggestAgentForMessage,
 } from "./lib/agents";
 import { safeEvaluateMath, tryParseLocalCommand } from "./lib/commandEngine";
+import { parseExtensionCommand } from "./lib/extensions";
+import { loadCustomGems, saveCustomGems } from "./lib/gems";
+import {
+  checkCompanionBridgeStatus,
+  dispatchBridgeCommand,
+  fetchNativeDeviceTelemetry,
+} from "./lib/bridgeDispatch";
 import {
   buildCallActionLinks,
   buildMessageActionLinks,
@@ -125,6 +135,7 @@ import type {
   ChatAttachment,
   ChatMessage,
   ChatThread,
+  CustomGem,
   EvolutionSnapshot,
   Flashcard,
   ImprovementProposal,
@@ -159,12 +170,12 @@ const VALID_TABS: NavTab[] = [
   "chat",
   "agents",
   "vision",
-  "docs",
   "revision",
   "timetable",
   "tools",
   "report",
   "security",
+  "settings",
 ];
 
 async function hashLocalPin(pin: string): Promise<string> {
@@ -267,6 +278,26 @@ export default function App() {
   const [wakeReplyText, setWakeReplyText] = useState("");
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [customGems, setCustomGems] = useState<CustomGem[]>(() => loadCustomGems());
+  const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [imageModalOpen, setImageModalOpen] = useState(false);
+  const [imageModalPrompt, setImageModalPrompt] = useState("");
+  const [openDocsSignal, setOpenDocsSignal] = useState(0);
+
+  useEffect(() => {
+    if (activeTab === "docs") {
+      setActiveTab("chat");
+    }
+  }, [activeTab]);
+
+  const activeGem = useMemo(() => {
+    if (!prefs.activeGemId) return null;
+    return customGems.find((g) => g.id === prefs.activeGemId) || null;
+  }, [customGems, prefs.activeGemId]);
+
+  useEffect(() => {
+    saveCustomGems(customGems);
+  }, [customGems]);
 
   // Focus timer state (seconds remaining)
   const [timerSeconds, setTimerSeconds] = useState<number>(0);
@@ -436,26 +467,15 @@ export default function App() {
     };
   }, []);
 
-  // Poll Android Companion bridge status while Live Voice or Command Center is open
+  // Poll Android Companion bridge status (direct on-device 127.0.0.1:8765 first, then remote cloud bridge)
   useEffect(() => {
     if (!voiceOpen && activeTab !== "dashboard") return;
     let cancelled = false;
     const checkBridge = async () => {
-      try {
-        const res = await fetch(
-          `/api/bridge/status?pairCode=${encodeURIComponent(bridgePairCode)}`
-        );
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          online?: boolean;
-          lastAck?: { status: string; message: string; at: number } | null;
-        };
-        if (!cancelled) {
-          setBridgeOnline(Boolean(data.online));
-          if (data.lastAck?.message) setLastBridgeAck(data.lastAck);
-        }
-      } catch {
-        if (!cancelled) setBridgeOnline(false);
+      const status = await checkCompanionBridgeStatus(bridgePairCode);
+      if (!cancelled) {
+        setBridgeOnline(status.online);
+        if (status.lastAck?.message) setLastBridgeAck(status.lastAck);
       }
     };
     void checkBridge();
@@ -637,7 +657,13 @@ export default function App() {
     [weakTopics]
   );
 
+  const speakFallbackTimerRef = useRef<number | null>(null);
+
   const handleStopSpeak = () => {
+    if (speakFallbackTimerRef.current) {
+      window.clearTimeout(speakFallbackTimerRef.current);
+      speakFallbackTimerRef.current = null;
+    }
     ttsAbortRef.current?.abort();
     ttsAbortRef.current = null;
     if (ttsAudioRef.current) {
@@ -654,14 +680,32 @@ export default function App() {
       setSpeakingId(null);
       return;
     }
+    if (speakFallbackTimerRef.current) {
+      window.clearTimeout(speakFallbackTimerRef.current);
+      speakFallbackTimerRef.current = null;
+    }
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(cleaned);
     utterance.lang = /[\u0900-\u097F]/.test(cleaned) ? "hi-IN" : "en-IN";
     utterance.rate = 0.98;
-    utterance.onend = () => setSpeakingId(null);
-    utterance.onerror = () => setSpeakingId(null);
+    const finish = () => {
+      if (speakFallbackTimerRef.current) {
+        window.clearTimeout(speakFallbackTimerRef.current);
+        speakFallbackTimerRef.current = null;
+      }
+      setSpeakingId((prev) => (prev === id ? null : prev));
+    };
+    utterance.onend = finish;
+    utterance.onerror = finish;
     setSpeakingId(id);
-    window.speechSynthesis.speak(utterance);
+    // Safety timer: Android/Chrome speechSynthesis sometimes skips onend forever
+    const estMs = Math.min(22000, Math.max(4500, cleaned.length * 85));
+    speakFallbackTimerRef.current = window.setTimeout(finish, estMs);
+    try {
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      finish();
+    }
   };
 
   const handleSpeak = (id: string, text: string) => {
@@ -690,9 +734,15 @@ export default function App() {
           }),
         });
         if (!res.ok) throw new Error("TTS unavailable");
-        const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
-        if (!data.audioBase64 || controller.signal.aborted) {
-          throw new Error("Empty TTS");
+        const data = (await res.json()) as {
+          audioBase64?: string;
+          mimeType?: string;
+          fallback?: string;
+        };
+        if (controller.signal.aborted) return;
+        if (data.fallback === "browser" || !data.audioBase64) {
+          speakWithBrowserFallback(id, cleaned);
+          return;
         }
         const audio = new Audio(
           `data:${data.mimeType || "audio/wav"};base64,${data.audioBase64}`
@@ -1992,10 +2042,211 @@ export default function App() {
       setWakePhase("thinking");
     }
 
+    let effectiveText = text;
+
+    // Gemini-style @ App Extensions (@YouTube, @Maps, @Gmail, @WhatsApp, @Settings, @Device, @Live)
+    if (!attachment && !historyOverride && text.startsWith("@")) {
+      const parsedExt = parseExtensionCommand(text);
+      if (parsedExt) {
+        if (parsedExt.kind === "live") {
+          setVoiceAutoStart(true);
+          setVoiceOpen(true);
+          showToast("Opening Talk Live");
+          return;
+        }
+        if (parsedExt.kind === "image") {
+          setImageModalPrompt(parsedExt.prompt);
+          setImageModalOpen(true);
+          showToast("Opening Image Generator");
+          return;
+        }
+        if (parsedExt.kind === "docs") {
+          setActiveTab("chat");
+          setOpenDocsSignal((n) => n + 1);
+          showToast("Select a PDF, doc, or code file to analyze in Chat");
+          return;
+        }
+        if (parsedExt.kind === "research") {
+          const query = parsedExt.query.trim();
+          if (!query) {
+            setActiveTab("chat");
+            showToast("Type @Research followed by your topic");
+            return;
+          }
+          const userMsg: ChatMessage = {
+            id: makeId("u"),
+            role: "user",
+            content: text,
+            mode: activeMode,
+            createdAt: Date.now(),
+          };
+          const researchMsgId = makeId("a");
+          const placeholderMsg: ChatMessage = {
+            id: researchMsgId,
+            role: "assistant",
+            content: "",
+            mode: "chat",
+            createdAt: Date.now(),
+          };
+          setMessages((prev) => [...prev, userMsg, placeholderMsg]);
+          setActiveTab("chat");
+          setIsStreaming(true);
+          setStreamingStatus(`Deep Research: ${query.slice(0, 48)}...`);
+          try {
+            const res = await fetch("/api/research/deep", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                query,
+                depth: "deep",
+                language: profile.language,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              throw new Error(data?.error || "Deep research failed.");
+            }
+            const answerText = data.answer || "No research results found.";
+            const sources = Array.isArray(data.sources) ? data.sources : [];
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === researchMsgId
+                  ? { ...m, content: answerText, sources }
+                  : m
+              )
+            );
+            if (fromWakeWord) {
+              setWakeReplyText(answerText);
+              setWakePhase("speaking");
+              handleSpeak(researchMsgId, answerText);
+            }
+          } catch (err) {
+            const errMsg =
+              err instanceof Error ? err.message : "Could not run deep research right now.";
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === researchMsgId
+                  ? { ...m, content: errMsg, error: true }
+                  : m
+              )
+            );
+            if (fromWakeWord) setWakePhase("idle");
+          } finally {
+            setIsStreaming(false);
+            setStreamingStatus(null);
+          }
+          return;
+        }
+        if (parsedExt.kind === "ai_rewrite") {
+          effectiveText = parsedExt.prompt;
+        } else {
+          const userMsg: ChatMessage = {
+            id: makeId("u"),
+            role: "user",
+            content: text,
+            mode: activeMode,
+            createdAt: Date.now(),
+          };
+          let replyText = "";
+          let replyLinks: ActionLink[] = [];
+
+          if (parsedExt.kind === "url") {
+            const link: ActionLink = {
+              label: parsedExt.label,
+              url: parsedExt.url,
+              description: parsedExt.url,
+              external: true,
+            };
+            replyLinks = [link];
+            if (bridgeOnline) {
+              void dispatchBridgeCommand(bridgePairCode, {
+                action: "open_url",
+                text: parsedExt.url,
+              });
+              replyText = `Sent **${parsedExt.label}** to your paired Android phone.`;
+            } else {
+              tryAutoLaunchLink(link);
+              replyText = `Ready — tap **${parsedExt.label}** below to open it.`;
+            }
+          } else if (parsedExt.kind === "settings") {
+            if (bridgeOnline) {
+              void dispatchBridgeCommand(bridgePairCode, {
+                action: "open_settings",
+                text: parsedExt.panel,
+              });
+              replyText = `Opening **${parsedExt.panel} settings** on your paired Android phone.`;
+            } else {
+              replyText = `To open Android **${parsedExt.panel} settings** directly, pair **Ankita Gesture Companion** with code \`${bridgePairCode}\` (download it from the Command Center).`;
+            }
+          } else if (parsedExt.kind === "device") {
+            const native = await fetchNativeDeviceTelemetry();
+            if (native) {
+              replyText = [
+                `**Live Device Status (${native.model} · Android ${native.androidVersion})**`,
+                `- Battery: ${native.batteryPercent ?? "N/A"}%${native.charging ? " (Charging)" : ""}${native.temperatureC ? ` · ${native.temperatureC}°C` : ""}`,
+                `- RAM: ${native.ramUsedGb} GB used / ${native.ramTotalGb} GB`,
+                `- Storage: ${native.storageFreeGb} GB free / ${native.storageTotalGb} GB`,
+                `- Network: ${native.network}`,
+                `- Screen: ${native.screen} · Torch: ${native.flashlightOn ? "ON" : "OFF"}`,
+                native.activePackage ? `- Active app: \`${native.activePackage}\`` : null,
+                `- Connection: Direct Phone Mode (127.0.0.1:8765)`,
+              ]
+                .filter(Boolean)
+                .join("\n");
+            } else {
+              const navExt = navigator as Navigator & {
+                deviceMemory?: number;
+                connection?: { effectiveType?: string };
+              };
+              const online = navigator.onLine ? "Online" : "Offline";
+              const net = navExt.connection?.effectiveType
+                ? ` (${navExt.connection.effectiveType.toUpperCase()})`
+                : "";
+              const mem =
+                typeof navExt.deviceMemory === "number"
+                  ? `${navExt.deviceMemory} GB`
+                  : "Browser hidden";
+              const cores = navigator.hardwareConcurrency
+                ? `${navigator.hardwareConcurrency} cores`
+                : "Unknown";
+              replyText = [
+                "**Live Device Status (Browser)**",
+                `- Network: ${online}${net}`,
+                `- Memory hint: ${mem}`,
+                `- CPU threads: ${cores}`,
+                `- Android Companion: ${bridgeOnline ? "Connected" : `Not connected (code: \`${bridgePairCode}\`)`}`,
+                lastBridgeAck?.message ? `- Last phone action: ${lastBridgeAck.message}` : null,
+              ]
+                .filter(Boolean)
+                .join("\n");
+            }
+          }
+
+          const assistantMsg: ChatMessage = {
+            id: makeId("a"),
+            role: "assistant",
+            content: replyText,
+            mode: "chat",
+            createdAt: Date.now(),
+            isLocalCommand: true,
+            actionLinks: replyLinks,
+          };
+          setMessages((prev) => [...prev, userMsg, assistantMsg]);
+          setActiveTab("chat");
+          if (fromWakeWord) {
+            setWakeReplyText(replyText);
+            setWakePhase("speaking");
+            handleSpeak(assistantMsg.id, replyText);
+          }
+          return;
+        }
+      }
+    }
+
     // Try instant offline local command first (zero API call / zero data usage)
     if (!attachment && !historyOverride) {
       const localResult = tryParseLocalCommand(
-        text,
+        effectiveText,
         contacts,
         appConnectors,
         automations
@@ -2396,7 +2647,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
         body: JSON.stringify({
-          message: text,
+          message: effectiveText || text,
           history: priorHistory,
           profile,
           activeMode: resolvedMode,
@@ -2413,6 +2664,11 @@ export default function App() {
           autonomousMode: prefs.autonomousMode !== false,
           thinkingLevel: prefs.thinkingDepth || "auto",
           responseStyle: prefs.responseStyle || "balanced",
+          customInstructions: prefs.customInstructions || "",
+          customTone: prefs.customTone || "balanced",
+          activeGem: activeGem
+            ? { name: activeGem.name, instructions: activeGem.instructions }
+            : null,
           memoryContext,
           attachment: attachment
             ? {
@@ -2636,15 +2892,55 @@ export default function App() {
     },
   });
 
-  // Dismiss speaking wake overlay cleanly shortly after speech finishes
+  // Dismiss wake overlay immediately when wake mode is turned off
   useEffect(() => {
-    if (wakePhase === "speaking" && speakingId === null) {
-      const t = window.setTimeout(() => {
+    if (!wakeModeActive && wakePhase !== "idle") {
+      handleStopSpeak();
+      setWakePhase("idle");
+      setWakeHeardText("");
+      setWakeReplyText("");
+    }
+  }, [wakeModeActive, wakePhase]);
+
+  // Guaranteed auto-hide lifecycle for WakeAssistantOverlay after work completes or stalls
+  useEffect(() => {
+    if (wakePhase === "idle") return;
+
+    if (wakePhase === "speaking") {
+      if (speakingId === null) {
+        const t = window.setTimeout(() => {
+          setWakePhase((prev) => (prev === "speaking" ? "idle" : prev));
+          setWakeHeardText("");
+          setWakeReplyText("");
+        }, 1200);
+        return () => window.clearTimeout(t);
+      }
+      // Hard upper bound in case audio playback hangs silently
+      const maxT = window.setTimeout(() => {
         setWakePhase((prev) => (prev === "speaking" ? "idle" : prev));
-      }, 1500);
+        setWakeHeardText("");
+        setWakeReplyText("");
+      }, 25000);
+      return () => window.clearTimeout(maxT);
+    }
+
+    if (wakePhase === "triggered") {
+      const t = window.setTimeout(() => {
+        setWakePhase((prev) => (prev === "triggered" ? "idle" : prev));
+        setWakeHeardText("");
+      }, 9500);
       return () => window.clearTimeout(t);
     }
-  }, [wakePhase, speakingId]);
+
+    if (wakePhase === "thinking" && !isStreaming) {
+      const t = window.setTimeout(() => {
+        setWakePhase((prev) => (prev === "thinking" ? "idle" : prev));
+        setWakeHeardText("");
+        setWakeReplyText("");
+      }, 6000);
+      return () => window.clearTimeout(t);
+    }
+  }, [wakePhase, speakingId, isStreaming]);
 
   // Honor PWA home-screen shortcut /?voice=1 to launch straight into Live Voice
   useEffect(() => {
@@ -2670,7 +2966,10 @@ export default function App() {
       if (next) {
         showToast('Listening! Say "Ankita" or "Hey Ankita" anytime.');
       } else {
+        handleStopSpeak();
         setWakePhase("idle");
+        setWakeHeardText("");
+        setWakeReplyText("");
         wakeWord.cancelArmed();
         showToast("Wake word turned off");
       }
@@ -2982,15 +3281,10 @@ export default function App() {
     if (name === "open_device_settings") {
       const panel = String(args.panel || "wifi").trim().toLowerCase();
       if (bridgeOnline) {
-        void fetch("/api/bridge/enqueue", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            pairCode: bridgePairCode,
-            action: "open_settings",
-            text: panel,
-          }),
-        }).catch(() => undefined);
+        void dispatchBridgeCommand(bridgePairCode, {
+          action: "open_settings",
+          text: panel,
+        });
         return {
           summary: `Opening ${panel} settings on paired Android phone`,
           response: { status: "android_dispatched", panel },
@@ -3041,15 +3335,10 @@ export default function App() {
       }
 
       if (bridgeOnline) {
-        void fetch("/api/bridge/enqueue", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            pairCode: bridgePairCode,
-            action: "open_url",
-            text: url,
-          }),
-        }).catch(() => undefined);
+        void dispatchBridgeCommand(bridgePairCode, {
+          action: "open_url",
+          text: url,
+        });
       }
 
       return {
@@ -3069,6 +3358,106 @@ export default function App() {
       return {
         summary: `Copied "${content.slice(0, 60)}${content.length > 60 ? "…" : ""}"`,
         response: { status: "ok", length: content.length },
+      };
+    }
+
+    if (name === "device_control") {
+      const act = String(args.action || "").trim().toLowerCase();
+      const val = String(args.value || "").trim();
+      const lbl = String(args.label || "").trim();
+      let bridgeAction = "";
+      let bridgeText = "";
+      let human = act;
+
+      switch (act) {
+        case "flashlight_on":
+          bridgeAction = "set_flashlight";
+          bridgeText = "on";
+          human = "Flashlight ON";
+          break;
+        case "flashlight_off":
+          bridgeAction = "set_flashlight";
+          bridgeText = "off";
+          human = "Flashlight OFF";
+          break;
+        case "flashlight_toggle":
+          bridgeAction = "set_flashlight";
+          bridgeText = "toggle";
+          human = "Toggle flashlight";
+          break;
+        case "volume_up":
+          bridgeAction = "set_volume";
+          bridgeText = "up";
+          human = "Volume up";
+          break;
+        case "volume_down":
+          bridgeAction = "set_volume";
+          bridgeText = "down";
+          human = "Volume down";
+          break;
+        case "mute":
+          bridgeAction = "set_volume";
+          bridgeText = "mute";
+          human = "Mute volume";
+          break;
+        case "unmute":
+          bridgeAction = "set_volume";
+          bridgeText = "unmute";
+          human = "Unmute volume";
+          break;
+        case "open_notifications":
+          bridgeAction = "open_notifications";
+          human = "Open notifications shade";
+          break;
+        case "open_quick_settings":
+          bridgeAction = "open_quick_settings";
+          human = "Open Quick Settings";
+          break;
+        case "take_screenshot":
+          bridgeAction = "take_screenshot";
+          human = "Take screenshot";
+          break;
+        case "lock_screen":
+          bridgeAction = "lock_screen";
+          human = "Lock screen";
+          break;
+        case "set_alarm":
+          bridgeAction = "set_native_alarm";
+          bridgeText = `${val}|${lbl}`;
+          human = `Native alarm ${val}`;
+          break;
+        case "set_timer":
+          bridgeAction = "set_native_timer";
+          bridgeText = `${val || "60"}|${lbl}`;
+          human = `Native timer ${val || "60"}s`;
+          break;
+        default:
+          return {
+            summary: `Unsupported device control: ${act}`,
+            response: { status: "error", action: act },
+          };
+      }
+
+      if (bridgeOnline) {
+        void dispatchBridgeCommand(bridgePairCode, {
+          action: bridgeAction,
+          text: bridgeText,
+        });
+        return {
+          summary: `Executed on device: ${human}`,
+          response: { status: "android_dispatched", action: act, human },
+        };
+      }
+
+      return {
+        summary: `${human} requires Ankita Gesture Companion connected on this phone.`,
+        response: {
+          status: "requires_android_companion",
+          action: act,
+          pairCode: bridgePairCode,
+          instruction:
+            "Tell the user honestly that controlling hardware (flashlight, volume, screenshot, lock, notifications) requires Ankita Gesture Companion running and enabled on their Android phone.",
+        },
       };
     }
 
@@ -3106,23 +3495,17 @@ export default function App() {
         }
       }
 
-      // 2. Paired Android Companion polling server bridge
+      // 2. Paired Android Companion (direct on-device 127.0.0.1:8765 or remote cloud bridge)
       if (bridgeOnline) {
-        void fetch("/api/bridge/enqueue", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            pairCode: bridgePairCode,
-            action,
-            x,
-            y,
-            endX,
-            endY,
-            text,
-            durationMs,
-            reason,
-          }),
-        }).catch(() => undefined);
+        void dispatchBridgeCommand(bridgePairCode, {
+          action,
+          x,
+          y,
+          endX,
+          endY,
+          text,
+          durationMs,
+        });
         return {
           summary: `Sent ${action}${text ? ` "${text}"` : ""}${x !== undefined && y !== undefined ? ` at (${Math.round(x * 100)}%, ${Math.round(y * 100)}%)` : ""} to paired Android phone${reason ? ` — ${reason}` : ""}`,
           response: {
@@ -3408,19 +3791,17 @@ export default function App() {
   const headerNavItems: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
     { id: "dashboard", label: "Home", icon: <Home className="h-5 w-5" /> },
     { id: "chat", label: "Chat", icon: <MessageSquare className="h-5 w-5" /> },
-    { id: "vision", label: "Vision", icon: <Eye className="h-5 w-5" /> },
-    { id: "docs", label: "Docs", icon: <FileText className="h-5 w-5" /> },
+    { id: "vision", label: "Screen", icon: <Eye className="h-5 w-5" /> },
     { id: "tools", label: "Tools", icon: <Wrench className="h-5 w-5" /> },
   ];
 
   const workspaceRailItems: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
-    { id: "dashboard", label: "Command Center", icon: <Home className="h-3.5 w-3.5" /> },
-    { id: "chat", label: "Chat & Voice", icon: <MessageSquare className="h-3.5 w-3.5" /> },
-    { id: "vision", label: "Vision & Screen", icon: <Eye className="h-3.5 w-3.5" /> },
-    { id: "docs", label: "Docs & Research", icon: <FileText className="h-3.5 w-3.5" /> },
-    { id: "agents", label: "13-Agent System", icon: <Cpu className="h-3.5 w-3.5" /> },
+    { id: "dashboard", label: "Home", icon: <Home className="h-3.5 w-3.5" /> },
+    { id: "chat", label: "Chat & Docs AI", icon: <MessageSquare className="h-3.5 w-3.5" /> },
+    { id: "vision", label: "Screen & Vision", icon: <Eye className="h-3.5 w-3.5" /> },
+    { id: "agents", label: "AI Agents", icon: <Cpu className="h-3.5 w-3.5" /> },
     { id: "tools", label: "Phone & Auto", icon: <Wrench className="h-3.5 w-3.5" /> },
-    { id: "report", label: "Master Report", icon: <BarChart3 className="h-3.5 w-3.5" /> },
+    { id: "settings", label: "Settings", icon: <Settings className="h-3.5 w-3.5" /> },
     { id: "security", label: "Security & Privacy", icon: <Shield className="h-3.5 w-3.5" /> },
   ];
 
@@ -3547,6 +3928,19 @@ export default function App() {
             className="flex h-10 w-10 items-center justify-center rounded-xl text-[#525C6E] hover:bg-[#EDF0F4] md:hidden dark:text-[#93A0B4] dark:hover:bg-[#1D2530]"
           >
             <History className="h-5 w-5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("settings")}
+            aria-label="Open Settings and AI API Manager"
+            title="Settings → AI API Manager"
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors ${
+              activeTab === "settings"
+                ? "bg-[#E6F2F4] text-[#0F5C6E] dark:bg-[#132C34] dark:text-[#38A3B8]"
+                : "text-[#525C6E] hover:bg-[#EDF0F4] dark:text-[#93A0B4] dark:hover:bg-[#1D2530]"
+            }`}
+          >
+            <Settings className="h-4.5 w-4.5" />
           </button>
           <button
             type="button"
@@ -3842,7 +4236,6 @@ export default function App() {
               autonomousMode={prefs.autonomousMode !== false}
               pendingReminders={reminders.filter((r) => !r.completed)}
               activeAlarmsCount={alarms.filter((a) => a.enabled).length}
-              dueCardsCount={dueCardsCount}
               memoriesCount={memories.length}
               automations={automations}
               proposalsCount={proposals.length}
@@ -3865,6 +4258,12 @@ export default function App() {
                 setEvolutionTab(proposals.length > 0 ? "upgrades" : "briefing");
                 setEvolutionOpen(true);
               }}
+              onOpenCustomize={() => setCustomizeOpen(true)}
+              onOpenImageGen={() => {
+                setImageModalPrompt("");
+                setImageModalOpen(true);
+              }}
+              activeGemName={activeGem?.name || null}
               onToggleWakeWord={handleToggleWakeMode}
               onRunAutomation={(routine) => {
                 runAutomation(routine, "tools");
@@ -3905,22 +4304,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === "docs" && (
-            <DocsResearchView
-              defaultLanguage={profile.language}
-              onNotify={showToast}
-              onLogAction={(tool, input, output, status) => {
-                logAction({
-                  tool,
-                  inputSummary: input.slice(0, 140),
-                  outputSummary: output.slice(0, 200),
-                  rationale: "Document AI or live internet research",
-                  status,
-                  reversible: true,
-                });
-              }}
-            />
-          )}
+          {activeTab === "docs" && null}
 
           {activeTab === "report" && (
             <MasterReportView
@@ -3943,6 +4327,24 @@ export default function App() {
               prefs={prefs}
               actionLog={actionLog}
               apps={appConnectors}
+              onUpdatePrefs={handleUpdatePrefs}
+              onUpdatePermission={handleUpdatePermission}
+              onEmergencyStop={handleEmergencyStop}
+              onClearActionLog={() => {
+                setActionLog([]);
+                showToast("Activity log cleared");
+              }}
+              onExportBackup={handleExportJsonBackup}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeTab === "settings" && (
+            <SettingsView
+              prefs={prefs}
+              actionLog={actionLog}
+              apps={appConnectors}
+              initialSection="apis"
               onUpdatePrefs={handleUpdatePrefs}
               onUpdatePermission={handleUpdatePermission}
               onEmergencyStop={handleEmergencyStop}
@@ -4035,6 +4437,13 @@ export default function App() {
               onExportChatMarkdown={handleExportChatMarkdown}
               busyActionId={busyActionId}
               onOpenVoice={() => setVoiceOpen(true)}
+              onOpenCustomize={() => setCustomizeOpen(true)}
+              onOpenImageGen={() => {
+                setImageModalPrompt("");
+                setImageModalOpen(true);
+              }}
+              openDocsSignal={openDocsSignal}
+              activeGemName={activeGem?.name || null}
               onOpenHistory={() => {
                 setHistoryTab("history");
                 setHistoryOpen(true);
@@ -4242,7 +4651,7 @@ export default function App() {
       {/* Mobile Bottom Navigation Bar (56px + safe inset — compact to stay under 15% cap) */}
       <nav
         aria-label="Primary navigation"
-        className="grid shrink-0 grid-cols-5 border-t border-[#DDE2E8] bg-white pb-safe md:hidden dark:border-[#1E2940] dark:bg-[#0B101B]"
+        className="grid shrink-0 grid-cols-4 border-t border-[#DDE2E8] bg-white pb-safe md:hidden dark:border-[#1E2940] dark:bg-[#0B101B]"
       >
         {headerNavItems.map((item) => {
           const active = activeTab === item.id;
@@ -4384,6 +4793,13 @@ export default function App() {
           memoryContext={memoryContext}
           lowDataMode={prefs.lowDataMode}
           autonomousMode={prefs.autonomousMode !== false}
+          customInstructions={prefs.customInstructions || ""}
+          customTone={prefs.customTone || "balanced"}
+          activeGem={
+            activeGem
+              ? { name: activeGem.name, instructions: activeGem.instructions }
+              : null
+          }
           bridgePairCode={bridgePairCode}
           bridgeOnline={bridgeOnline}
           lastScreenAction={lastScreenAction}
@@ -4449,10 +4865,26 @@ export default function App() {
           setVoiceAutoStart(true);
           setVoiceOpen(true);
         }}
+        onFollowUp={(nextText) => {
+          handleStopSpeak();
+          void handleSend(nextText, undefined, true);
+        }}
+        onTurnOffWakeWord={() => {
+          handleStopSpeak();
+          wakeWord.cancelArmed();
+          setWakePhase("idle");
+          setWakeHeardText("");
+          setWakeReplyText("");
+          setWakeModeActive(false);
+          setPrefs((p) => ({ ...p, wakeWordEnabled: false }));
+          showToast("Wake word turned off");
+        }}
         onDismiss={() => {
           handleStopSpeak();
           wakeWord.cancelArmed();
           setWakePhase("idle");
+          setWakeHeardText("");
+          setWakeReplyText("");
         }}
       />
 
@@ -4518,8 +4950,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Floating AI Bubble & Mini Chat */}
-      {!voiceOpen && !pinLocked && (
+      {/* Floating AI Bubble & Mini Chat (hidden on Home & Chat to stay distraction-free) */}
+      {!voiceOpen && !pinLocked && activeTab !== "dashboard" && activeTab !== "chat" && (
         <FloatingAssistant
           isStreaming={isStreaming}
           lastReply={lastAssistantPreview}
@@ -4528,6 +4960,11 @@ export default function App() {
             void handleSend(text);
           }}
           onOpenVoice={() => setVoiceOpen(true)}
+          onOpenVision={() => setActiveTab("vision")}
+          onOpenImageGen={() => {
+            setImageModalPrompt("");
+            setImageModalOpen(true);
+          }}
           onOpenFullChat={() => setActiveTab("chat")}
         />
       )}
@@ -4629,6 +5066,57 @@ export default function App() {
           <p className="text-sm font-medium">Sensitive-screen protection active</p>
         </div>
       )}
+
+      {/* Gemini-style Customize & Custom Gems Studio */}
+      <CustomizeModal
+        open={customizeOpen}
+        gems={customGems}
+        prefs={prefs}
+        profile={profile}
+        onClose={() => setCustomizeOpen(false)}
+        onSaveGems={setCustomGems}
+        onUpdatePrefs={(patch) => setPrefs((p) => ({ ...p, ...patch }))}
+        onUpdateProfile={(patch) => setProfile((p) => ({ ...p, ...patch }))}
+        onTryGemPrompt={(gem) => {
+          setPrefs((p) => ({
+            ...p,
+            activeGemId: gem.id,
+            responseStyle: gem.responseStyle,
+          }));
+          setActiveTab("chat");
+          void handleSend(gem.starterPrompt);
+        }}
+      />
+
+      {/* Image Generator Modal */}
+      <ImageGenerateModal
+        open={imageModalOpen}
+        initialPrompt={imageModalPrompt}
+        onClose={() => setImageModalOpen(false)}
+        onNotify={showToast}
+        onSendToChat={(item) => {
+          const userMsg: ChatMessage = {
+            id: makeId("u"),
+            role: "user",
+            content: `@Image ${item.prompt}`,
+            mode: activeMode,
+            createdAt: Date.now(),
+          };
+          const assistantMsg: ChatMessage = {
+            id: makeId("a"),
+            role: "assistant",
+            content: `Generated **${item.style}** image (${item.aspectRatio} · ${item.model}).`,
+            mode: "chat",
+            createdAt: Date.now(),
+            imagePreview: item.imageUrl,
+            attachmentName: item.prompt.slice(0, 60),
+            attachmentKind: "image",
+          };
+          setMessages((prev) => [...prev, userMsg, assistantMsg]);
+          setActiveTab("chat");
+          showToast("Image added to chat");
+        }}
+      />
 
       {/* Subtle Transient Toast */}
       {toast && (

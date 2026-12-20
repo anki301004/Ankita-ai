@@ -1,9 +1,15 @@
 package com.ankita.companion
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -118,6 +124,20 @@ private fun GestureCompanionScreen() {
     }
     val isConnected by GestureAccessibilityService.isConnected.collectAsState()
     val screenSize by GestureAccessibilityService.screenSizePx.collectAsState()
+    val wakeRunning by WakeWordService.isRunning.collectAsState()
+    val wakeStatus by WakeWordService.status.collectAsState()
+    val wakeLastHeard by WakeWordService.lastHeard.collectAsState()
+    val wakeLastReply by WakeWordService.lastReply.collectAsState()
+
+    val wakePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
+            WakeWordService.start(context)
+        }
+    }
     val activePackage by GestureAccessibilityService.activePackageName.collectAsState()
     val logs by GestureAccessibilityService.gestureLogs.collectAsState()
 
@@ -137,12 +157,15 @@ private fun GestureCompanionScreen() {
 
     var testPadTaps by remember { mutableIntStateOf(0) }
 
-    // Live Voice Bridge state
+    // Live Voice Bridge state (persisted locally)
+    val prefs = remember(context) {
+        context.getSharedPreferences("ankita_companion_prefs", android.content.Context.MODE_PRIVATE)
+    }
     val bridgeClient = remember(scope) { CompanionBridgeClient(scope) }
     val bridgeRunning by bridgeClient.isRunning.collectAsState()
     val bridgeStatus by bridgeClient.statusText.collectAsState()
-    var bridgeUrl by remember { mutableStateOf("https://") }
-    var bridgePairCode by remember { mutableStateOf("") }
+    var bridgeUrl by remember { mutableStateOf(prefs.getString("bridge_url", "https://") ?: "https://") }
+    var bridgePairCode by remember { mutableStateOf(prefs.getString("bridge_pair_code", "") ?: "") }
     var quickActionText by remember { mutableStateOf("") }
 
     DisposableEffect(bridgeClient) {
@@ -261,6 +284,14 @@ private fun GestureCompanionScreen() {
                                 fontFamily = FontFamily.Monospace,
                                 color = TextSecondary
                             )
+                            if (isSettingEnabled && !isConnected) {
+                                Text(
+                                    text = "Fix: In Accessibility Settings, toggle Ankita Gesture Control OFF and back ON. On MIUI / HyperOS, set Battery Saver to No restrictions.",
+                                    fontSize = 11.sp,
+                                    color = WarnAmber,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                            }
                         }
                     }
 
@@ -283,17 +314,113 @@ private fun GestureCompanionScreen() {
                 }
             }
 
-            // Live Voice Bridge Pairing Card (connects Ankita Talk Live -> this phone)
-            SectionCard(title = "Pair with Ankita Talk Live") {
+            // Background Wake Word ("Ankita") Foreground Service Card
+            SectionCard(title = "Background Wake Word (\"Ankita\")") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (wakeRunning) "● Active in background" else "○ Off",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (wakeRunning) SuccessGreen else TextSecondary
+                        )
+                        Text(
+                            text = wakeStatus,
+                            fontSize = 11.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = wakeRunning,
+                        onCheckedChange = { shouldEnable ->
+                            if (shouldEnable) {
+                                val perms = buildList {
+                                    add(Manifest.permission.RECORD_AUDIO)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        add(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                }
+                                val micOk = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (micOk) {
+                                    WakeWordService.start(context)
+                                } else {
+                                    wakePermissionLauncher.launch(perms.toTypedArray())
+                                }
+                            } else {
+                                WakeWordService.stop(context)
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AmoledBg,
+                            checkedTrackColor = CyanAccent
+                        )
+                    )
+                }
+                if (wakeLastHeard.isNotBlank()) {
+                    Text(
+                        text = "Last heard: \"$wakeLastHeard\"",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = CyanAccent
+                    )
+                }
+                if (wakeLastReply.isNotBlank()) {
+                    Text(
+                        text = "Reply: $wakeLastReply",
+                        fontSize = 11.sp,
+                        color = TextPrimary
+                    )
+                }
                 Text(
-                    text = "Status: $bridgeStatus",
+                    text = "Say \"Ankita\" or \"Hey Ankita\" even from other apps (e.g. \"Ankita torch on\", \"Ankita battery\", \"Ankita open YouTube\", \"Ankita scroll down\").",
+                    fontSize = 11.sp,
+                    color = TextSecondary
+                )
+            }
+
+            // Live Voice Bridge Pairing Card (Direct on-device + optional public remote URL)
+            SectionCard(title = "Pair with Ankita Talk Live") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(SurfaceSubtle)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = if (serviceActive) {
+                                "● Direct Phone Mode Ready (127.0.0.1:8765)"
+                            } else {
+                                "○ Direct Phone Mode waiting for Accessibility bind"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (serviceActive) SuccessGreen else WarnAmber
+                        )
+                        Text(
+                            text = "Open Ankita in Chrome on this same phone — it connects automatically with zero URL needed!",
+                            fontSize = 11.sp,
+                            color = TextSecondary
+                        )
+                    }
+                }
+                Text(
+                    text = "Remote Bridge: $bridgeStatus",
                     fontSize = 12.sp,
                     color = if (bridgeStatus.startsWith("Live Connected")) SuccessGreen else TextSecondary
                 )
                 OutlinedTextField(
                     value = bridgeUrl,
                     onValueChange = { bridgeUrl = it },
-                    label = { Text("Ankita App URL (https://...)", fontSize = 12.sp) },
+                    label = { Text("Public Backend URL (optional, no AI Studio login)", fontSize = 11.sp) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = CyanAccent,
@@ -324,8 +451,15 @@ private fun GestureCompanionScreen() {
                 )
                 Button(
                     onClick = {
-                        if (bridgeRunning) bridgeClient.stop()
-                        else bridgeClient.start(bridgeUrl, bridgePairCode)
+                        if (bridgeRunning) {
+                            bridgeClient.stop()
+                        } else {
+                            prefs.edit()
+                                .putString("bridge_url", bridgeUrl.trim())
+                                .putString("bridge_pair_code", bridgePairCode.trim().uppercase())
+                                .apply()
+                            bridgeClient.start(bridgeUrl, bridgePairCode)
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (bridgeRunning) Color(0xFFEF4444) else PurpleAccent,
@@ -335,9 +469,71 @@ private fun GestureCompanionScreen() {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = if (bridgeRunning) "Disconnect Live Bridge" else "Connect Live Voice Control",
+                        text = if (bridgeRunning) "Disconnect Remote Bridge" else "Connect Remote Bridge",
                         fontWeight = FontWeight.SemiBold
                     )
+                }
+            }
+
+            // Native Device Hardware Controls Card
+            SectionCard(title = "Device Controls") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { GestureAccessibilityService.instance?.setFlashlight("toggle") },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Torch", color = CyanAccent, fontSize = 12.sp) }
+                    OutlinedButton(
+                        onClick = { GestureAccessibilityService.instance?.adjustDeviceVolume("down") },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Vol -", color = TextPrimary, fontSize = 12.sp) }
+                    OutlinedButton(
+                        onClick = { GestureAccessibilityService.instance?.adjustDeviceVolume("up") },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Vol +", color = TextPrimary, fontSize = 12.sp) }
+                    OutlinedButton(
+                        onClick = { GestureAccessibilityService.instance?.adjustDeviceVolume("mute") },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Mute", color = TextPrimary, fontSize = 12.sp) }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { GestureAccessibilityService.instance?.openNotificationsShade() },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Alerts", color = TextPrimary, fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { GestureAccessibilityService.instance?.openQuickSettingsShade() },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Quick Set.", color = TextPrimary, fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { GestureAccessibilityService.instance?.takeDeviceScreenshot() },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, PurpleAccent.copy(alpha = 0.6f)),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Shot", color = PurpleAccent, fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { GestureAccessibilityService.instance?.lockDeviceScreen() },
+                        enabled = serviceActive,
+                        border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f)),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Lock", color = Color(0xFFEF4444), fontSize = 11.sp) }
                 }
             }
 

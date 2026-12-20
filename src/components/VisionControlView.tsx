@@ -111,26 +111,54 @@ export function VisionControlView({
       return;
     }
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      setError("Screen capture is not supported in this browser. Upload a screenshot instead.");
+      setError("Live screen sharing isn't supported in this browser. Upload a screenshot or use Camera instead.");
       return;
     }
     stopActiveStream();
     setError(null);
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 10, max: 15 } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      stream.getVideoTracks()[0]?.addEventListener("ended", () => stopActiveStream());
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: {
+            width: { ideal: 1280, max: 1920 },
+            height: { ideal: 720, max: 1080 },
+            frameRate: { ideal: 10, max: 15 },
+          },
+          audio: false,
+        });
+      } catch (constraintErr) {
+        const name = constraintErr instanceof Error ? constraintErr.name : "";
+        if (name === "NotAllowedError" || name === "AbortError") throw constraintErr;
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: false,
+        });
       }
+      streamRef.current = stream;
+      stream.getVideoTracks().forEach((track) => {
+        track.addEventListener("ended", () => stopActiveStream());
+      });
       setIsCapturingScreen(true);
+      const video = videoRef.current;
+      if (video) {
+        video.srcObject = stream;
+        video.muted = true;
+        video.playsInline = true;
+        video.onloadedmetadata = () => {
+          void video.play().catch(() => undefined);
+        };
+        void video.play().catch(() => undefined);
+      }
       onLogAction("screen_capture", "getDisplayMedia", "Authorized live screen stream started", "ok");
-    } catch {
-      setError("Screen sharing was cancelled or blocked by browser permissions.");
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "";
+      if (name === "NotAllowedError" || name === "AbortError") {
+        setError("Screen sharing was cancelled. Tap Share Screen to choose a tab or window.");
+      } else {
+        setError("Screen sharing could not start in this browser. Try uploading a screenshot or using Camera.");
+      }
+      stopActiveStream();
     }
   };
 
@@ -199,8 +227,33 @@ export function VisionControlView({
   };
 
   const handleAnalyze = async () => {
-    if (!imageBase64) {
-      setError("Capture a screen frame, snap a camera photo, or upload a screenshot first.");
+    let activeBase64 = imageBase64;
+    let activeMime = mimeType;
+
+    // Auto-capture current live screen or camera frame if user taps Analyze directly
+    if ((isCapturingScreen || isCameraActive) && videoRef.current) {
+      const video = videoRef.current;
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        const maxW = 1280;
+        const scale = video.videoWidth > maxW ? maxW / video.videoWidth : 1;
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(video.videoWidth * scale);
+        canvas.height = Math.round(video.videoHeight * scale);
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+          activeBase64 = dataUrl.split(",")[1] || null;
+          activeMime = "image/jpeg";
+          setPreviewUrl(dataUrl);
+          setImageBase64(activeBase64);
+          setMimeType(activeMime);
+        }
+      }
+    }
+
+    if (!activeBase64) {
+      setError("Share your screen, open the camera, or upload a screenshot first.");
       return;
     }
     setAnalyzing(true);
@@ -210,8 +263,8 @@ export function VisionControlView({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          imageBase64,
-          mimeType,
+          imageBase64: activeBase64,
+          mimeType: activeMime,
           mode,
           prompt: prompt.trim() || undefined,
         }),
@@ -292,6 +345,7 @@ export function VisionControlView({
             <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-xl border border-dashed border-[#DDE2E8] bg-[#F6F7F9] dark:border-[#1E2940] dark:bg-[#05070D]">
               <video
                 ref={videoRef}
+                autoPlay
                 muted
                 playsInline
                 className={`h-full w-full object-contain ${

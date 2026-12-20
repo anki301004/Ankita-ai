@@ -30,7 +30,8 @@ export type NavTab =
   | "timetable"
   | "tools"
   | "report"
-  | "security";
+  | "security"
+  | "settings";
 
 export interface StudentProfile {
   name: string;
@@ -305,6 +306,26 @@ export interface SecurityPermissions {
   memoryWrite: boolean;
 }
 
+export type CustomTone =
+  | "balanced"
+  | "direct"
+  | "friendly"
+  | "teacher"
+  | "formal"
+  | "hinglish";
+
+export interface CustomGem {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  starterPrompt: string;
+  accent: "cyan" | "purple" | "emerald" | "amber" | "rose";
+  responseStyle: ResponseStyle;
+  createdAt: number;
+  isPreset?: boolean;
+}
+
 export interface AppPreferences {
   theme: "light" | "dark";
   lowDataMode: boolean;
@@ -326,6 +347,9 @@ export interface AppPreferences {
   showPipelineTrace?: boolean;
   lockPinHash?: string;
   permissions?: SecurityPermissions;
+  customInstructions?: string;
+  customTone?: CustomTone;
+  activeGemId?: string | null;
 }
 
 export const MODE_META: Array<{

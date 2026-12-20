@@ -12,6 +12,9 @@ if (
     window.location.hostname === "127.0.0.1")
 ) {
   window.addEventListener("load", () => {
-    void navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    void navigator.serviceWorker
+      .register("/sw.js", { updateViaCache: "none" })
+      .then((reg) => reg.update().catch(() => undefined))
+      .catch(() => undefined);
   });
 }

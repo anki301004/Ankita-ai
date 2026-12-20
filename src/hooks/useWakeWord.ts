@@ -97,9 +97,10 @@ export function useWakeWord({
       window.clearTimeout(armedTimerRef.current);
       armedTimerRef.current = null;
     }
-    if (armedRef.current) {
-      armedRef.current = false;
-      setArmed(false);
+    const wasArmed = armedRef.current;
+    armedRef.current = false;
+    setArmed(false);
+    if (wasArmed) {
       onWakeArmedChangeRef.current?.(false, "");
     }
   }, []);
@@ -112,7 +113,7 @@ export function useWakeWord({
       onWakeArmedChangeRef.current?.(true, partial);
       armedTimerRef.current = window.setTimeout(() => {
         clearArmed();
-      }, 8000);
+      }, 7000);
     },
     [clearArmed]
   );
@@ -259,6 +260,15 @@ export function useWakeWord({
           stopRecognizer();
           releaseWakeLock();
           onPermissionDeniedRef.current?.(msg);
+        } else if (shouldRunRef.current && (errCode === "network" || errCode === "aborted")) {
+          // Transient interruption (e.g., background tab or brief offline blip) — schedule smooth restart
+          if (restartTimerRef.current) window.clearTimeout(restartTimerRef.current);
+          restartTimerRef.current = window.setTimeout(() => {
+            restartTimerRef.current = null;
+            if (shouldRunRef.current && !recognitionRef.current) {
+              startRecognizer();
+            }
+          }, 900);
         }
       };
 
@@ -266,10 +276,11 @@ export function useWakeWord({
         recognitionRef.current = null;
         setListening(false);
         if (shouldRunRef.current) {
+          if (restartTimerRef.current) window.clearTimeout(restartTimerRef.current);
           restartTimerRef.current = window.setTimeout(() => {
             restartTimerRef.current = null;
             startRecognizer();
-          }, 350);
+          }, 250);
         }
       };
 
@@ -313,8 +324,10 @@ export function useWakeWord({
 
   useEffect(() => {
     const handleVisibility = () => {
-      if (document.visibilityState === "visible" && enabled && !paused) {
-        void requestWakeLock();
+      if (enabled && !paused) {
+        if (document.visibilityState === "visible") {
+          void requestWakeLock();
+        }
         if (!recognitionRef.current) {
           shouldRunRef.current = true;
           startRecognizer();
@@ -324,9 +337,42 @@ export function useWakeWord({
     document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       document.removeEventListener("visibilitychange", handleVisibility);
-      releaseWakeLock();
+      if (!enabled) releaseWakeLock();
     };
   }, [enabled, paused, requestWakeLock, releaseWakeLock, startRecognizer]);
+
+  // Keep wake listener alive if browser pauses/ends recognizer silently during backgrounding
+  useEffect(() => {
+    if (!enabled || paused || !supported) return;
+    const interval = window.setInterval(() => {
+      if (shouldRunRef.current && !recognitionRef.current && !restartTimerRef.current) {
+        startRecognizer();
+      }
+    }, 4000);
+    return () => window.clearInterval(interval);
+  }, [enabled, paused, supported, startRecognizer]);
+
+  // Expose subtle Media Session status so mobile/desktop browsers prioritize active wake mode
+  useEffect(() => {
+    if (!enabled) return;
+    try {
+      const nav = navigator as Navigator & {
+        mediaSession?: {
+          metadata?: unknown;
+          playbackState?: string;
+        };
+      };
+      if (nav.mediaSession && typeof MediaMetadata !== "undefined") {
+        nav.mediaSession.metadata = new MediaMetadata({
+          title: 'Listening for "Ankita"',
+          artist: "ANKITA Voice Assistant",
+        });
+        nav.mediaSession.playbackState = paused ? "paused" : "playing";
+      }
+    } catch {
+      // Optional enhancement
+    }
+  }, [enabled, paused]);
 
   return {
     supported,

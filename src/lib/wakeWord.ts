@@ -23,7 +23,7 @@ export function matchWakeWord(rawTranscript: string): WakeMatch {
 
   // Matches optional greeting prefix + Ankita (Latin phonetic variants or Devanagari)
   const wakeRegex =
-    /(?:^|[\s,.!?])((?:hey|hi|hello|ok|okay|oye|suno|sun|namaste|हे|हाय|हेलो|ओके|सुनो|अरे)\s+)?(ankita|ankeeta|ankitha|an\s+kita|ankit\s*a|अंकिता|अंकित\s*आ)(?:[\s,.:;!?-]+|$)/i;
+    /(?:^|[\s,.!?])((?:hey|hay|hi|hello|ok|okay|oye|suno|sun|namaste|हे|हाय|हेलो|ओके|सुनो|अरे)\s+)?(ankita|ankeeta|ankitha|an\s+kita|ankit\s*a|अंकिता|अंकित\s*आ)(?:[\s,.:;!?-]+|$)/i;
 
   const match = wakeRegex.exec(original);
   if (!match) {

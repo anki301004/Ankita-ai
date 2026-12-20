@@ -16,6 +16,7 @@ A standalone Kotlin + Jetpack Compose companion app implementing a custom `Acces
   - `openSettingsPanel(panel)` — opens Android Settings panels (`wifi`, `bluetooth`, `display`, `sound`, `battery`, `apps`, `notifications`, `location`, `accessibility`, `storage`)
   - `openAppByName(query)` — discovers and launches installed apps via `PackageManager` (`<queries>` configured for Android 11+)
   - `openUri(rawUrl)` — safely opens `http`, `https`, `mailto`, `tel`, and `sms` links via `ACTION_VIEW`
+  - Native hardware & OS controls: `getDeviceTelemetry()` (`GET /device`: real battery %, °C, RAM, storage, network, active app), `setFlashlight`, `adjustDeviceVolume`, `openNotificationsShade`, `openQuickSettingsShade`, `takeDeviceScreenshot`, `lockDeviceScreen`, `setNativeAlarm`, and `setNativeTimer`
   - Safe `GestureDescription.StrokeDescription` clamping & `AccessibilityService.GestureResultCallback` handling on the main thread.
 - `app/src/main/java/com/ankita/companion/CompanionBridgeClient.kt` — Zero-dependency HTTP polling client (`GET /api/bridge/poll`, `POST /api/bridge/ack`) that pairs with Ankita Talk Live using a 6-character code so spoken voice commands (including gestures, typing, searching, `open_settings`, `open_app`, and `open_url`) execute directly on the phone.
 - `app/src/main/java/com/ankita/companion/AccessibilityStatusHelper.kt` — Checks `AccessibilityManager` + `Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES` and opens `Settings.ACTION_ACCESSIBILITY_SETTINGS`.
@@ -23,6 +24,12 @@ A standalone Kotlin + Jetpack Compose companion app implementing a custom `Acces
 
 ## How to Build & Run
 
+### Option A: Cloud APK (No PC / No Android Studio)
+1. Push or upload this `android-companion/` folder to a GitHub repository.
+2. Open the **Actions** tab — the included `.github/workflows/build-apk.yml` workflow builds `app-debug.apk` automatically.
+3. Download **`ankita-gesture-companion-debug-apk`** from the workflow run, unzip, and install the APK on your Android phone.
+
+### Option B: Android Studio (Local)
 1. Open the `android-companion/` folder in **Android Studio** (Ladybug or newer recommended, JDK 17).
 2. Let Gradle sync (compileSdk 35, targetSdk 35, minSdk 26).
 3. Run the `app` configuration on a physical Android device or emulator (API 26+; gesture dispatch requires API 24+).
@@ -40,3 +47,9 @@ A standalone Kotlin + Jetpack Compose companion app implementing a custom `Acces
 - **Battery optimization:** Some OEMs (Xiaomi/MIUI, Oppo, Vivo, Realme) aggressively stop background services; set battery usage to **Unrestricted** if the service disconnects unexpectedly.
 - **Google Play policy:** Publishing an app using `AccessibilityService` on Google Play requires clear accessibility/user-approved automation justification and prominent in-app disclosure.
 - **API note:** Android's SDK callback class is `AccessibilityService.GestureResultCallback` (this implementation handles both `onCompleted` and `onCancelled` safely on the main `Handler`).
+
+## Troubleshooting
+
+- **`Value <!doctype of type java.lang.String cannot be converted to JSONObject`:** AI Studio preview URLs (`ais-dev-*` and `ais-pre-*`) redirect non-browser HTTP clients to a cookie-check login HTML page. Use **Direct Phone Mode** (`http://127.0.0.1:8765`, enabled automatically whenever Ankita Gesture Control is connected!) by opening Ankita Web in Chrome on the **same phone**, or deploy Ankita to a public URL without login redirects.
+- **`Enabled (waiting for system bind)`:** Common on Xiaomi / HyperOS / MIUI after installing or updating an APK. Open **Settings → Accessibility → Ankita Gesture Control**, toggle it **OFF and back ON**, and set **Battery saver → No restrictions** (plus **Autostart ON** on MIUI/HyperOS).
+

@@ -31,6 +31,7 @@ import type {
   QuickNote,
   ReminderItem,
 } from "../types";
+import { ApiManagerView } from "./ApiManagerView";
 import { AutomationsView } from "./AutomationsView";
 import { FreeKitView } from "./FreeKitView";
 
@@ -123,7 +124,7 @@ export function ToolsView({
   defaultCity,
 }: ToolsViewProps) {
   const [section, setSection] = useState<
-    "phone" | "automations" | "freekit" | "resources" | "commands"
+    "phone" | "automations" | "apis" | "freekit" | "resources" | "commands"
   >("phone");
   const [confirmClearLog, setConfirmClearLog] = useState(false);
   const [category, setCategory] =
@@ -244,6 +245,17 @@ export function ToolsView({
             </button>
             <button
               type="button"
+              onClick={() => setSection("apis")}
+              className={`min-h-[38px] shrink-0 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                section === "apis"
+                  ? "bg-[#0F5C6E] text-white dark:bg-[#38A3B8] dark:text-[#0B1117]"
+                  : "text-[#525C6E] hover:text-[#141923] dark:text-[#93A0B4] dark:hover:text-[#E8EEF5]"
+              }`}
+            >
+              AI APIs
+            </button>
+            <button
+              type="button"
               onClick={() => setSection("freekit")}
               className={`min-h-[38px] shrink-0 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors ${
                 section === "freekit"
@@ -277,6 +289,8 @@ export function ToolsView({
             </button>
           </div>
         </div>
+
+        {section === "apis" && <ApiManagerView onNotify={onNotify} />}
 
         {section === "freekit" && (
           <FreeKitView

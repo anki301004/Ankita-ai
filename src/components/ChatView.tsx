@@ -3,6 +3,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   ArrowUp,
+  AtSign,
   BookmarkPlus,
   Brain,
   Briefcase,
@@ -14,10 +15,12 @@ import {
   ExternalLink,
   FileAudio,
   FileText,
+  Gem,
   Globe,
   GraduationCap,
   HeartPulse,
   History,
+  Image as ImageIcon,
   ImagePlus,
   Layers,
   Loader2,
@@ -42,6 +45,7 @@ import {
 import { AnkitaOrb } from "./AnkitaOrb";
 import { PipelineTraceBar } from "./PipelineTraceBar";
 import { AI_AGENTS, getAgentById, suggestAgentForMessage } from "../lib/agents";
+import { filterExtensions } from "../lib/extensions";
 import { extractOptionalNextPrompt, parseNextPrompt } from "../lib/nextPrompt";
 import {
   MODE_META,
@@ -117,6 +121,10 @@ interface ChatViewProps {
   busyActionId: string | null;
   onOpenVoice: () => void;
   onOpenHistory?: () => void;
+  onOpenCustomize?: () => void;
+  onOpenImageGen?: () => void;
+  openDocsSignal?: number;
+  activeGemName?: string | null;
   onDeleteMessage?: (id: string) => void;
   onSaveMessageToMemory?: (text: string) => void;
   showPipelineTrace?: boolean;
@@ -270,6 +278,10 @@ export function ChatView({
   busyActionId,
   onOpenVoice,
   onOpenHistory,
+  onOpenCustomize,
+  onOpenImageGen,
+  openDocsSignal = 0,
+  activeGemName,
   onDeleteMessage,
   onSaveMessageToMemory,
 }: ChatViewProps) {
@@ -286,9 +298,18 @@ export function ChatView({
   const [isDragging, setIsDragging] = useState(false);
   const [editingUserMsgId, setEditingUserMsgId] = useState<string | null>(null);
   const [editingUserText, setEditingUserText] = useState("");
+  const extensionSuggestions = filterExtensions(input);
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const lastDocsSignalRef = useRef(0);
+
+  useEffect(() => {
+    if (openDocsSignal > 0 && openDocsSignal !== lastDocsSignalRef.current) {
+      lastDocsSignalRef.current = openDocsSignal;
+      window.setTimeout(() => fileInputRef.current?.click(), 120);
+    }
+  }, [openDocsSignal]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -708,6 +729,54 @@ export function ChatView({
                 <span className="hidden sm:inline">Live Web</span>
                 <span className="sm:hidden">Web</span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const trimmed = input.trim();
+                  if (trimmed && !trimmed.startsWith("@")) {
+                    void onSend(`@Research ${trimmed}`);
+                    setInput("");
+                  } else {
+                    loadPromptIntoComposer("@Research ");
+                  }
+                }}
+                title="Deep Research with live web citations right in Chat"
+                aria-label="Run Deep Research in Chat"
+                className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[#DDE2E8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#525C6E] transition-colors hover:border-[#0891B2]/50 hover:text-[#141923] dark:border-[#283140] dark:bg-[#0D1117] dark:text-[#93A0B4] dark:hover:text-[#E8EEF5]"
+              >
+                <Search className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Research</span>
+              </button>
+              {onOpenImageGen && (
+                <button
+                  type="button"
+                  onClick={onOpenImageGen}
+                  title="Generate AI image"
+                  aria-label="Open image generator"
+                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[#DDE2E8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#525C6E] transition-colors hover:border-[#0891B2]/50 hover:text-[#141923] dark:border-[#283140] dark:bg-[#0D1117] dark:text-[#93A0B4] dark:hover:text-[#E8EEF5]"
+                >
+                  <ImageIcon className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Image</span>
+                </button>
+              )}
+              {onOpenCustomize && (
+                <button
+                  type="button"
+                  onClick={onOpenCustomize}
+                  title="Customize Ankita (Custom Gems, tone & instructions)"
+                  aria-label="Customize Ankita AI"
+                  className={`inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    activeGemName
+                      ? "border-[#A855F7]/50 bg-[#A855F7]/10 text-[#7E22CE] dark:border-[#A855F7]/60 dark:bg-[#A855F7]/15 dark:text-[#C084FC]"
+                      : "border-[#DDE2E8] bg-white text-[#525C6E] hover:border-[#0F5C6E]/50 hover:text-[#141923] dark:border-[#283140] dark:bg-[#0D1117] dark:text-[#93A0B4] dark:hover:text-[#E8EEF5]"
+                  }`}
+                >
+                  <Gem className="h-3.5 w-3.5" />
+                  <span className="max-w-[96px] truncate hidden sm:inline">
+                    {activeGemName || "Customize"}
+                  </span>
+                </button>
+              )}
               {onOpenHistory && (
                 <button
                   type="button"
@@ -1044,6 +1113,30 @@ export function ChatView({
                         </div>
                       );
                     })()}
+
+                    {msg.imagePreview && (
+                      <div className="mb-3 overflow-hidden rounded-xl border border-[#DDE2E8] bg-[#F6F7F9] dark:border-[#283140] dark:bg-[#0D1117]">
+                        <img
+                          src={msg.imagePreview}
+                          alt={msg.attachmentName || "Generated image"}
+                          referrerPolicy="no-referrer"
+                          className="max-h-96 w-full object-contain"
+                        />
+                        <div className="flex items-center justify-between border-t border-[#DDE2E8] px-3 py-1.5 text-[11px] text-[#525C6E] dark:border-[#283140] dark:text-[#93A0B4]">
+                          <span className="truncate pr-2">
+                            {msg.attachmentName || "Generated image"}
+                          </span>
+                          <a
+                            href={msg.imagePreview}
+                            download="ankita-generated-image.jpg"
+                            className="inline-flex shrink-0 items-center gap-1 font-medium text-[#0F5C6E] hover:underline dark:text-[#38A3B8]"
+                          >
+                            <Download className="h-3 w-3" />
+                            Save
+                          </a>
+                        </div>
+                      </div>
+                    )}
 
                     {msg.pipeline && msg.pipeline.length > 0 && (
                       <PipelineTraceBar stages={msg.pipeline} />
@@ -1476,6 +1569,48 @@ export function ChatView({
             </div>
           )}
 
+          {extensionSuggestions.length > 0 && (
+            <div
+              role="listbox"
+              aria-label="App extensions"
+              className="mb-2 max-h-56 overflow-y-auto rounded-2xl border border-[#DDE2E8] bg-white p-1.5 shadow-xl subtle-scroll dark:border-[#1E2940] dark:bg-[#0B101B]"
+            >
+              <p className="px-2.5 py-1 text-[10px] font-semibold tracking-wide text-[#525C6E] uppercase dark:text-[#94A3B8]">
+                App Extensions
+              </p>
+              <div className="grid gap-0.5 sm:grid-cols-2">
+                {extensionSuggestions.map((ext) => (
+                  <button
+                    key={ext.id}
+                    type="button"
+                    role="option"
+                    onClick={() => {
+                      if (ext.id === "docs") {
+                        setInput("");
+                        fileInputRef.current?.click();
+                        return;
+                      }
+                      const next = ext.id === "device" || ext.id === "live" || ext.id === "calendar" || ext.id === "drive"
+                        ? `${ext.handle}`
+                        : `${ext.handle} `;
+                      loadPromptIntoComposer(next);
+                    }}
+                    className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[#F6F7F9] dark:hover:bg-[#121A2B]"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-[#0F5C6E] dark:text-[#22D3EE]">
+                        {ext.handle}
+                      </p>
+                      <p className="truncate text-[11px] text-[#525C6E] dark:text-[#94A3B8]">
+                        {ext.hint}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <form
             onSubmit={handleSubmit}
             onDragOver={(e) => {
@@ -1542,6 +1677,16 @@ export function ChatView({
               ) : (
                 <Mic className="h-5 w-5" />
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => loadPromptIntoComposer("@")}
+              title="App Extensions (@Docs, @Research, @Image, @YouTube, @Maps)"
+              aria-label="Insert @ app extension"
+              className="flex h-11 w-9 shrink-0 items-center justify-center rounded-xl text-[#525C6E] transition-colors hover:bg-[#E2E6EC] hover:text-[#0F5C6E] dark:text-[#93A0B4] dark:hover:bg-[#1D2530] dark:hover:text-[#22D3EE]"
+            >
+              <AtSign className="h-4 w-4" />
             </button>
 
             <textarea

@@ -19,6 +19,7 @@ import {
   Shield,
   Smartphone,
   Sparkles,
+  Square,
   Volume2,
   VolumeX,
   X,
@@ -66,6 +67,9 @@ interface VoiceAgentPanelProps {
   };
   lowDataMode: boolean;
   autonomousMode?: boolean;
+  customInstructions?: string;
+  customTone?: string;
+  activeGem?: { name: string; instructions: string } | null;
   activeAgent?: string;
   initialVoiceName?: string;
   initialStrictNoInterrupt?: boolean;
@@ -131,6 +135,9 @@ export function VoiceAgentPanel({
   memoryContext,
   lowDataMode,
   autonomousMode = false,
+  customInstructions = "",
+  customTone = "balanced",
+  activeGem = null,
   activeAgent = "general",
   initialVoiceName = "Kore",
   initialStrictNoInterrupt = false,
@@ -182,15 +189,21 @@ export function VoiceAgentPanel({
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const nextStartTimeRef = useRef(0);
+  const lastAudioStartAtMsRef = useRef(0);
   const lastAudioEndAtMsRef = useRef(0);
   const bargeInFramesRef = useRef(0);
   const turnSealRef = useRef(true);
+  const statusRef = useRef<ConnectionState>(status);
   const isMutedRef = useRef(false);
   const isSpeakerMutedRef = useRef(false);
   const strictRef = useRef(strictNoInterrupt);
   const onExecuteToolRef = useRef(onExecuteTool);
   const transcriptEndRef = useRef<HTMLDivElement>(null);
   const quickInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -263,6 +276,18 @@ export function VoiceAgentPanel({
       nextStartTimeRef.current = outputCtxRef.current.currentTime;
     } else {
       nextStartTimeRef.current = 0;
+    }
+  };
+
+  const interruptAssistant = (notifyServer = true) => {
+    const hadAudio = activeSourcesRef.current.size > 0;
+    if (!hadAudio && statusRef.current !== "speaking") return;
+    stopAudioPlayback();
+    turnSealRef.current = true;
+    setStatus("listening");
+    setLevel(0.05);
+    if (notifyServer && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "interrupt" }));
     }
   };
 
@@ -406,71 +431,123 @@ export function VoiceAgentPanel({
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error("Camera is not supported in this browser.");
         }
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: nextFacing, width: { ideal: 640 }, height: { ideal: 480 } },
-          audio: false,
-        });
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: nextFacing, width: { ideal: 640 }, height: { ideal: 480 } },
+            audio: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: nextFacing },
+            audio: false,
+          });
+        }
       } else {
         if (!navigator.mediaDevices?.getDisplayMedia) {
-          throw new Error("Screen sharing is not supported in this browser.");
+          throw new Error(
+            "Live screen sharing isn't supported in this browser. Try Desktop Chrome/Edge or switch to Camera mode."
+          );
         }
-        stream = await navigator.mediaDevices.getDisplayMedia({
-          video: { width: { ideal: 960 }, height: { ideal: 540 } },
-          audio: false,
-        });
-        stream.getVideoTracks()[0]?.addEventListener("ended", () => {
-          stopVision();
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: {
+              width: { ideal: 1280, max: 1920 },
+              height: { ideal: 720, max: 1080 },
+              frameRate: { ideal: 5, max: 10 },
+            },
+            audio: false,
+          });
+        } catch (constraintErr) {
+          const name = constraintErr instanceof Error ? constraintErr.name : "";
+          if (name === "NotAllowedError" || name === "AbortError") {
+            throw constraintErr;
+          }
+          // Retry with minimal constraints for maximum browser compatibility
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: false,
+          });
+        }
+        stream.getVideoTracks().forEach((track) => {
+          track.addEventListener("ended", () => {
+            stopVision();
+          });
         });
       }
 
       videoStreamRef.current = stream;
       setVisionSource(source);
       setFacingMode(nextFacing);
-
-      const attachAndLoop = () => {
-        const videoEl = videoElRef.current;
-        if (!videoEl) return;
-        videoEl.srcObject = stream;
-        void videoEl.play().catch(() => undefined);
-
-        if (!videoCanvasRef.current) {
-          videoCanvasRef.current = document.createElement("canvas");
-        }
-        const canvas = videoCanvasRef.current;
-
-        const sendCurrentFrame = () => {
-          const socket = wsRef.current;
-          if (!socket || socket.readyState !== WebSocket.OPEN) return;
-          if (socket.bufferedAmount > 320 * 1024) return;
-          if (!videoEl.videoWidth || !videoEl.videoHeight) return;
-
-          const maxDim = source === "screen" ? 1024 : 640;
-          const scale = Math.min(1, maxDim / Math.max(videoEl.videoWidth, videoEl.videoHeight));
-          canvas.width = Math.max(1, Math.round(videoEl.videoWidth * scale));
-          canvas.height = Math.max(1, Math.round(videoEl.videoHeight * scale));
-          const ctx = canvas.getContext("2d");
-          if (!ctx) return;
-          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-          const dataUrl = canvas.toDataURL("image/jpeg", source === "screen" ? 0.72 : 0.65);
-          const base64 = dataUrl.split(",")[1];
-          if (base64) {
-            socket.send(JSON.stringify({ type: "video", video: base64 }));
-          }
-        };
-
-        // Send initial crisp frame promptly, then 1 FPS per Live API guideline
-        window.setTimeout(sendCurrentFrame, 250);
-        videoTimerRef.current = window.setInterval(sendCurrentFrame, 1000);
-      };
-
-      window.requestAnimationFrame(attachAndLoop);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Could not start camera or screen share."
-      );
+      const name = err instanceof Error ? err.name : "";
+      if (name === "NotAllowedError" || name === "AbortError") {
+        setErrorMsg("Screen sharing was cancelled. Tap Share Screen anytime to try again.");
+      } else {
+        setErrorMsg(
+          err instanceof Error ? err.message : "Could not start camera or screen share."
+        );
+      }
       stopVision();
     }
   };
+
+  // Reliably bind the active MediaStream after the preview <video> element mounts
+  useEffect(() => {
+    if (visionSource === "none") return;
+    const stream = videoStreamRef.current;
+    const videoEl = videoElRef.current;
+    if (!stream || !videoEl) return;
+
+    videoEl.srcObject = stream;
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+
+    if (!videoCanvasRef.current) {
+      videoCanvasRef.current = document.createElement("canvas");
+    }
+    const canvas = videoCanvasRef.current;
+
+    const sendCurrentFrame = () => {
+      const socket = wsRef.current;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      if (socket.bufferedAmount > 320 * 1024) return;
+      if (!videoEl.videoWidth || !videoEl.videoHeight) return;
+
+      const maxDim = visionSource === "screen" ? 1280 : 640;
+      const scale = Math.min(1, maxDim / Math.max(videoEl.videoWidth, videoEl.videoHeight));
+      canvas.width = Math.max(1, Math.round(videoEl.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(videoEl.videoHeight * scale));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL("image/jpeg", visionSource === "screen" ? 0.78 : 0.65);
+      const base64 = dataUrl.split(",")[1];
+      if (base64) {
+        socket.send(JSON.stringify({ type: "video", video: base64 }));
+      }
+    };
+
+    const handleReady = () => {
+      void videoEl.play().catch(() => undefined);
+      window.setTimeout(sendCurrentFrame, 120);
+    };
+
+    videoEl.addEventListener("loadedmetadata", handleReady);
+    videoEl.addEventListener("canplay", handleReady);
+    void videoEl.play().catch(() => undefined);
+
+    if (videoTimerRef.current) window.clearInterval(videoTimerRef.current);
+    videoTimerRef.current = window.setInterval(sendCurrentFrame, 1000);
+
+    return () => {
+      videoEl.removeEventListener("loadedmetadata", handleReady);
+      videoEl.removeEventListener("canplay", handleReady);
+      if (videoTimerRef.current) {
+        window.clearInterval(videoTimerRef.current);
+        videoTimerRef.current = null;
+      }
+    };
+  }, [visionSource]);
 
   const handleMidCallAgentSwitch = (nextAgentId: string) => {
     setSelectedAgent(nextAgentId);
@@ -506,11 +583,15 @@ export function VoiceAgentPanel({
     source.connect(outputGainRef.current ?? outCtx.destination);
 
     const now = outCtx.currentTime;
-    // Jitter buffer: 140ms cushion at fresh burst start, gapless back-to-back afterwards
+    // Snappy jitter buffer: 100ms cushion at fresh burst start, gapless afterwards
+    const isFreshBurst = activeSourcesRef.current.size === 0;
     const startAt =
-      nextStartTimeRef.current < now ? now + 0.14 : nextStartTimeRef.current;
+      nextStartTimeRef.current < now ? now + 0.1 : nextStartTimeRef.current;
     source.start(startAt);
     nextStartTimeRef.current = startAt + buffer.duration;
+    if (isFreshBurst) {
+      lastAudioStartAtMsRef.current = performance.now();
+    }
     lastAudioEndAtMsRef.current =
       performance.now() + (nextStartTimeRef.current - now) * 1000;
 
@@ -595,6 +676,9 @@ export function VoiceAgentPanel({
             activeAgent: selectedAgent,
             lowDataMode,
             autonomousMode,
+            customInstructions,
+            customTone,
+            activeGem,
             voiceName,
           })
         );
@@ -626,7 +710,7 @@ export function VoiceAgentPanel({
           inputAnalyserRef.current = inputAnalyser;
           source.connect(inputAnalyser);
 
-          const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+          const processor = inputCtx.createScriptProcessor(2048, 1, 1);
           processorRef.current = processor;
 
           processor.onaudioprocess = (e) => {
@@ -641,22 +725,25 @@ export function VoiceAgentPanel({
             const rawSamples = e.inputBuffer.getChannelData(0);
             const rms = computeRmsLevel(rawSamples);
             const isPlayingAudio = activeSourcesRef.current.size > 0;
-            const inEchoTail =
-              !isPlayingAudio &&
-              performance.now() - lastAudioEndAtMsRef.current < 420;
 
-            if (modeToUse !== "transcribe" && (isPlayingAudio || inEchoTail)) {
+            if (modeToUse !== "transcribe" && isPlayingAudio) {
               if (strictRef.current) {
                 // Strict mode: never interrupt Ankita while she speaks
                 return;
               }
-              if (rms > 0.42) {
+              // Gemini Live barge-in: keep streaming AEC-cleaned mic audio continuously
+              // so the server detects "stop", "ruko", or new questions at any volume.
+              // Also perform fast local cutoff when clear user speech is detected.
+              const pastRampGuard =
+                performance.now() - lastAudioStartAtMsRef.current > 200;
+              if (pastRampGuard && rms > 0.11) {
                 bargeInFramesRef.current += 1;
               } else {
                 bargeInFramesRef.current = 0;
               }
-              if (bargeInFramesRef.current < 4) {
-                return;
+              if (bargeInFramesRef.current >= 3) {
+                interruptAssistant(true);
+                setLevel(rms);
               }
             } else {
               bargeInFramesRef.current = 0;
@@ -748,6 +835,9 @@ export function VoiceAgentPanel({
     const clean = typedText.trim();
     if (!clean) return;
     if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+    if (activeSourcesRef.current.size > 0 || statusRef.current === "speaking") {
+      interruptAssistant(false);
+    }
     wsRef.current.send(JSON.stringify({ type: "text", text: clean }));
     appendTranscript("user", clean);
     setTypedText("");
@@ -812,8 +902,10 @@ export function VoiceAgentPanel({
       ? "Thinking deeply in background..."
       : status === "speaking"
       ? liveMode === "translate"
-        ? "Translating live"
-        : "Ankita is speaking"
+        ? "Translating live — speak anytime"
+        : strictNoInterrupt
+        ? "Ankita is speaking (tap orb to stop)"
+        : "Speaking — say 'stop' or ask anytime"
       : status === "listening"
       ? isMuted
         ? "Microphone muted"
@@ -1002,16 +1094,16 @@ export function VoiceAgentPanel({
                   title={
                     strictNoInterrupt
                       ? "Strict mode ON: Ankita finishes speaking without interruption"
-                      : "Auto barge-in ON: Speak loudly to interrupt Ankita"
+                      : "Gemini Live barge-in ON: Say 'stop' or speak anytime to interrupt"
                   }
                   className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors ${
                     strictNoInterrupt
-                      ? "border-[#0F5C6E]/40 bg-[#E6F2F4] text-[#0F5C6E] dark:border-[#38A3B8]/50 dark:bg-[#132C34] dark:text-[#38A3B8]"
-                      : "border-[#DDE2E8] bg-[#F6F7F9] text-[#525C6E] dark:border-[#283140] dark:bg-[#0D1117] dark:text-[#93A0B4]"
+                      ? "border-amber-400/70 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                      : "border-[#0F5C6E]/40 bg-[#E6F2F4] text-[#0F5C6E] dark:border-[#38A3B8]/50 dark:bg-[#132C34] dark:text-[#38A3B8]"
                   }`}
                 >
                   <Shield className="h-3.5 w-3.5" />
-                  <span>{strictNoInterrupt ? "No Cutoff" : "Echo Shield"}</span>
+                  <span>{strictNoInterrupt ? "No Cutoff" : "Interrupt ON"}</span>
                 </button>
               </>
             )}
@@ -1028,6 +1120,7 @@ export function VoiceAgentPanel({
               <div className="relative">
                 <video
                   ref={videoElRef}
+                  autoPlay
                   muted
                   playsInline
                   className="h-28 w-40 object-cover sm:h-32 sm:w-48"
@@ -1108,16 +1201,40 @@ export function VoiceAgentPanel({
             </div>
           )}
 
-          {/* Flagship Animated AI Assistant Orb */}
+          {/* Flagship Animated AI Assistant Orb (tap while speaking to interrupt instantly) */}
           <div className="flex flex-col items-center">
-            <AnkitaOrb
-              state={orbVisualState}
-              level={isMuted && status === "listening" ? 0 : level}
-              size="xl"
-              inputAnalyserRef={isMuted ? undefined : inputAnalyserRef}
-              outputAnalyserRef={isSpeakerMuted ? undefined : outputAnalyserRef}
-              showSpectrumBar
-            />
+            <button
+              type="button"
+              onClick={() => {
+                if (status === "speaking" && liveMode !== "transcribe") {
+                  interruptAssistant(true);
+                }
+              }}
+              aria-label={
+                status === "speaking" && liveMode !== "transcribe"
+                  ? "Tap to stop Ankita speaking"
+                  : "Ankita voice orb"
+              }
+              title={
+                status === "speaking" && liveMode !== "transcribe"
+                  ? "Tap to interrupt Ankita"
+                  : undefined
+              }
+              className={`rounded-full focus:outline-none ${
+                status === "speaking" && liveMode !== "transcribe"
+                  ? "cursor-pointer active:scale-95 transition-transform"
+                  : "cursor-default"
+              }`}
+            >
+              <AnkitaOrb
+                state={orbVisualState}
+                level={isMuted && status === "listening" ? 0 : level}
+                size="xl"
+                inputAnalyserRef={isMuted ? undefined : inputAnalyserRef}
+                outputAnalyserRef={isSpeakerMuted ? undefined : outputAnalyserRef}
+                showSpectrumBar
+              />
+            </button>
           </div>
 
           <p className="mt-3 text-center text-sm font-medium text-[#141923] dark:text-[#E8EEF5]">
@@ -1157,6 +1274,14 @@ export function VoiceAgentPanel({
                   <span>Copy</span>
                 </button>
               )}
+              <a
+                href="/api/companion/download"
+                download="ankita-gesture-companion.zip"
+                className="inline-flex items-center gap-1 rounded-md bg-[#0F5C6E]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#0F5C6E] hover:bg-[#0F5C6E]/20 dark:bg-[#22D3EE]/15 dark:text-[#22D3EE] dark:hover:bg-[#22D3EE]/25"
+              >
+                <Download className="h-2.5 w-2.5" />
+                <span>App (.zip)</span>
+              </a>
             </div>
           )}
 
@@ -1333,6 +1458,18 @@ export function VoiceAgentPanel({
           <div className="flex flex-wrap items-center justify-center gap-2.5">
             {isConnected ? (
               <>
+                {status === "speaking" && liveMode !== "transcribe" && (
+                  <button
+                    type="button"
+                    onClick={() => interruptAssistant(true)}
+                    aria-label="Stop Ankita speaking"
+                    className="inline-flex min-h-[46px] items-center gap-1.5 rounded-2xl border border-[#0F5C6E]/40 bg-[#E6F2F4] px-4 text-sm font-semibold text-[#0F5C6E] transition-colors hover:bg-[#D5EBEF] active:scale-95 dark:border-[#38A3B8]/50 dark:bg-[#132C34] dark:text-[#38A3B8] dark:hover:bg-[#193A45]"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                    <span>Stop</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => setIsMuted((m) => !m)}

@@ -2,17 +2,29 @@ package com.ankita.companion
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Path
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
+import android.provider.AlarmClock
 import android.provider.Settings
+import org.json.JSONObject
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
@@ -51,6 +63,7 @@ class GestureAccessibilityService : AccessibilityService() {
         _isConnected.value = true
         val (w, h) = getScreenSizePx()
         _screenSizePx.value = Pair(w, h)
+        LocalBridgeServer.start(this)
         Log.i(TAG, "GestureAccessibilityService connected. Screen: ${w}x${h}px")
         emitLog("Service connected (${w}×${h}px)")
     }
@@ -85,6 +98,7 @@ class GestureAccessibilityService : AccessibilityService() {
     }
 
     private fun clearServiceReference() {
+        LocalBridgeServer.stop()
         serviceRef = null
         _isConnected.value = false
     }
@@ -464,6 +478,206 @@ class GestureAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Collects real hardware telemetry from Android APIs (never simulated values).
+     */
+    fun getDeviceTelemetry(): JSONObject {
+        val batteryIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val batteryPercent = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt() else -1
+        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+        val tempTenths = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
+        val tempC = if (tempTenths > 0) tempTenths / 10.0 else -1.0
+
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val totalRamGb = if (memInfo.totalMem > 0) memInfo.totalMem / 1_073_741_824.0 else 0.0
+        val availRamGb = if (memInfo.availMem > 0) memInfo.availMem / 1_073_741_824.0 else 0.0
+        val usedRamGb = (totalRamGb - availRamGb).coerceAtLeast(0.0)
+
+        val stat = StatFs(Environment.getDataDirectory().path)
+        val totalStorageGb = (stat.blockCountLong * stat.blockSizeLong) / 1_073_741_824.0
+        val freeStorageGb = (stat.availableBlocksLong * stat.blockSizeLong) / 1_073_741_824.0
+
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val networkLabel = try {
+            val active = cm?.activeNetwork
+            val caps = active?.let { cm.getNetworkCapabilities(it) }
+            when {
+                caps == null -> "Offline"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Mobile Data"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                else -> "Connected"
+            }
+        } catch (_: Exception) {
+            "Unknown"
+        }
+
+        val (w, h) = getScreenSizePx()
+        return JSONObject().apply {
+            put("ok", true)
+            put("source", "android_native")
+            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("androidVersion", Build.VERSION.RELEASE ?: "")
+            put("batteryPercent", if (batteryPercent >= 0) batteryPercent else JSONObject.NULL)
+            put("charging", isCharging)
+            put("temperatureC", if (tempC > 0) Math.round(tempC * 10.0) / 10.0 else JSONObject.NULL)
+            put("ramTotalGb", Math.round(totalRamGb * 10.0) / 10.0)
+            put("ramUsedGb", Math.round(usedRamGb * 10.0) / 10.0)
+            put("storageTotalGb", Math.round(totalStorageGb * 10.0) / 10.0)
+            put("storageFreeGb", Math.round(freeStorageGb * 10.0) / 10.0)
+            put("network", networkLabel)
+            put("activePackage", _activePackageName.value ?: JSONObject.NULL)
+            put("screen", "${w}x${h}")
+            put("flashlightOn", flashlightEnabled)
+        }
+    }
+
+    /**
+     * Turns the rear flashlight/torch on, off, or toggles it using CameraManager.
+     */
+    fun setFlashlight(mode: String): Pair<Boolean, String> {
+        val targetState = when (mode.trim().lowercase()) {
+            "on", "true", "enable" -> true
+            "off", "false", "disable" -> false
+            else -> !flashlightEnabled
+        }
+        return try {
+            val camMgr = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = camMgr.cameraIdList.firstOrNull { id ->
+                val chars = camMgr.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val facingBack = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                hasFlash && facingBack
+            } ?: camMgr.cameraIdList.firstOrNull { id ->
+                camMgr.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return Pair(false, "No flashlight available on this device")
+
+            camMgr.setTorchMode(cameraId, targetState)
+            flashlightEnabled = targetState
+            val msg = if (targetState) "Flashlight turned ON" else "Flashlight turned OFF"
+            emitLog("✓ $msg")
+            Pair(true, msg)
+        } catch (e: Exception) {
+            emitLog("✕ Flashlight error: ${e.message}")
+            Pair(false, "Flashlight failed: ${e.message ?: "error"}")
+        }
+    }
+
+    /**
+     * Adjusts device volume cleanly via AudioManager (up, down, mute, unmute).
+     */
+    fun adjustDeviceVolume(action: String): Pair<Boolean, String> {
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val flags = AudioManager.FLAG_SHOW_UI
+            val msg = when (action.trim().lowercase()) {
+                "up", "raise", "increase" -> {
+                    am.adjustVolume(AudioManager.ADJUST_RAISE, flags)
+                    "Volume turned up"
+                }
+                "down", "lower", "decrease" -> {
+                    am.adjustVolume(AudioManager.ADJUST_LOWER, flags)
+                    "Volume turned down"
+                }
+                "mute", "silent" -> {
+                    am.adjustVolume(AudioManager.ADJUST_MUTE, flags)
+                    "Volume muted"
+                }
+                "unmute" -> {
+                    am.adjustVolume(AudioManager.ADJUST_UNMUTE, flags)
+                    "Volume unmuted"
+                }
+                else -> return Pair(false, "Unsupported volume action: $action")
+            }
+            emitLog("✓ $msg")
+            Pair(true, msg)
+        } catch (e: Exception) {
+            Pair(false, "Volume control failed: ${e.message ?: "error"}")
+        }
+    }
+
+    fun openNotificationsShade(): Boolean {
+        val ok = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+        emitLog(if (ok) "✓ Opened notifications" else "✕ Notifications action failed")
+        return ok
+    }
+
+    fun openQuickSettingsShade(): Boolean {
+        val ok = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+        emitLog(if (ok) "✓ Opened Quick Settings" else "✕ Quick Settings action failed")
+        return ok
+    }
+
+    fun lockDeviceScreen(): Pair<Boolean, String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val ok = performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+            emitLog(if (ok) "✓ Locked screen" else "✕ Lock screen rejected")
+            Pair(ok, if (ok) "Screen locked" else "Lock screen rejected by Android")
+        } else {
+            Pair(false, "Lock screen requires Android 9+")
+        }
+    }
+
+    fun takeDeviceScreenshot(): Pair<Boolean, String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val ok = performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+            emitLog(if (ok) "✓ Screenshot captured" else "✕ Screenshot rejected")
+            Pair(ok, if (ok) "Screenshot captured" else "Screenshot rejected by Android")
+        } else {
+            Pair(false, "Screenshot requires Android 9+")
+        }
+    }
+
+    /**
+     * Creates a real alarm in the phone's default Clock app (timeHHMM like "07:30").
+     */
+    fun setNativeAlarm(timeHHMM: String, label: String): Pair<Boolean, String> {
+        val parts = timeHHMM.trim().split(":")
+        val hour = parts.getOrNull(0)?.toIntOrNull() ?: return Pair(false, "Invalid time (use HH:MM)")
+        val minute = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        if (hour !in 0..23 || minute !in 0..59) return Pair(false, "Invalid time range")
+        return try {
+            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_HOUR, hour)
+                putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label.take(60))
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            emitLog("✓ Set alarm for %02d:%02d".format(hour, minute))
+            Pair(true, "Opened Clock to set alarm for %02d:%02d".format(hour, minute))
+        } catch (e: Exception) {
+            Pair(false, "Could not set alarm: ${e.message ?: "error"}")
+        }
+    }
+
+    /**
+     * Starts a real countdown timer in the phone's default Clock app.
+     */
+    fun setNativeTimer(seconds: Int, label: String): Pair<Boolean, String> {
+        val safeSec = seconds.coerceIn(1, 86_400)
+        return try {
+            val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                putExtra(AlarmClock.EXTRA_LENGTH, safeSec)
+                if (label.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, label.take(60))
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            emitLog("✓ Started ${safeSec}s timer")
+            Pair(true, "Opened Clock timer for ${safeSec}s")
+        } catch (e: Exception) {
+            Pair(false, "Could not start timer: ${e.message ?: "error"}")
+        }
+    }
+
     private fun clampPoint(x: Float, y: Float): PointFCompat {
         val (w, h) = getScreenSizePx()
         val clampedX = x.coerceIn(0f, (w - 1).toFloat())
@@ -566,6 +780,9 @@ class GestureAccessibilityService : AccessibilityService() {
 
         @Volatile
         private var serviceRef: WeakReference<GestureAccessibilityService>? = null
+
+        @Volatile
+        private var flashlightEnabled = false
 
         val instance: GestureAccessibilityService?
             get() = serviceRef?.get()

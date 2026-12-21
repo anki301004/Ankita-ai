@@ -6,6 +6,7 @@ import {
   EXPECTED_ANKITA_PACKAGE_ID,
   extractApkFromArtifactZip,
   extractPackageIdFromBinaryManifest,
+  resolveVerifiedCompanionApk,
   verifyApkBuffer,
 } from "../src/lib/apkRelease.ts";
 import {
@@ -256,4 +257,131 @@ test("downloadCompanionApk accepts verified APK and rejects source ZIP or wrong 
   assert.equal(statusErr.available, false);
   assert.equal(statusErr.verified, false);
   assert.equal(statusErr.status, "html_response");
+});
+
+test("resolveVerifiedCompanionApk uses ANKITA_REPO and ANKITA_GITHUB_TOKEN without forwarding token on redirect", async () => {
+  const prevRepo = process.env.ANKITA_REPO;
+  const prevTok = process.env.ANKITA_GITHUB_TOKEN;
+  const prevLegacyRepo = process.env.GITHUB_REPO;
+  const prevLegacyTok = process.env.GITHUB_TOKEN;
+  const fakeToken = "unit-test-token-not-real";
+
+  try {
+    // Legacy GITHUB_* names must be ignored
+    delete process.env.ANKITA_REPO;
+    delete process.env.ANKITA_GITHUB_TOKEN;
+    process.env.GITHUB_REPO = "legacy/ignored";
+    process.env.GITHUB_TOKEN = "legacy-ignored";
+    clearApkReleaseCache();
+    const unconfigured = await resolveVerifiedCompanionApk({
+      projectRoot: "/tmp/no-such-ankita-root",
+      forceRefresh: true,
+    });
+    assert.equal(unconfigured.status.status, "not_configured");
+    assert.ok(unconfigured.status.error?.includes("ANKITA_REPO"));
+    assert.ok(unconfigured.status.error?.includes("ANKITA_GITHUB_TOKEN"));
+
+    // Repo set, token missing
+    process.env.ANKITA_REPO = "anki301004/Ankita-ai";
+    delete process.env.ANKITA_GITHUB_TOKEN;
+    clearApkReleaseCache();
+    const missingTok = await resolveVerifiedCompanionApk({
+      projectRoot: "/tmp/no-such-ankita-root",
+      forceRefresh: true,
+    });
+    assert.equal(missingTok.status.status, "missing_token");
+    assert.ok(missingTok.status.error?.includes("ANKITA_GITHUB_TOKEN"));
+
+    // Full flow with mocked GitHub API + signed Azure blob redirect
+    process.env.ANKITA_GITHUB_TOKEN = fakeToken;
+    clearApkReleaseCache();
+
+    const apk = buildZip([
+      { name: "AndroidManifest.xml", data: buildBinaryAxmlManifest("com.ankita.companion", false) },
+      { name: "classes.dex", data: Buffer.from("dex") },
+      { name: "resources.arsc", data: Buffer.from("arsc") },
+    ]);
+    const artifactZip = buildZip([{ name: "app-debug.apk", data: apk, deflate: true }]);
+    let seenRunsUrl = "";
+    let redirectHadAuth = false;
+
+    const ok = await resolveVerifiedCompanionApk({
+      projectRoot: "/tmp/no-such-ankita-root",
+      forceRefresh: true,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const hdrs = new Headers(init?.headers);
+        if (url.includes("/actions/workflows/")) {
+          seenRunsUrl = url;
+          assert.equal(hdrs.get("authorization"), `Bearer ${fakeToken}`);
+          return new Response(
+            JSON.stringify({
+              workflow_runs: [
+                {
+                  id: 901,
+                  status: "completed",
+                  conclusion: "success",
+                  html_url: "https://github.com/anki301004/Ankita-ai/actions/runs/901",
+                  updated_at: "2026-12-21T08:00:00Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.includes("/actions/runs/901/artifacts")) {
+          return new Response(
+            JSON.stringify({
+              artifacts: [
+                {
+                  id: 42,
+                  name: "ankita-gesture-companion-debug-apk",
+                  expired: false,
+                  archive_download_url:
+                    "https://api.github.com/repos/anki301004/Ankita-ai/actions/artifacts/42/zip",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        if (url.includes("/artifacts/42/zip")) {
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location: "https://pipelines.actions.githubusercontent.com/signed-artifact.zip",
+            },
+          });
+        }
+        if (url.includes("pipelines.actions.githubusercontent.com")) {
+          redirectHadAuth = hdrs.has("authorization");
+          return new Response(
+            artifactZip.buffer.slice(
+              artifactZip.byteOffset,
+              artifactZip.byteOffset + artifactZip.byteLength
+            ) as ArrayBuffer,
+            { status: 200, headers: { "Content-Type": "application/zip" } }
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    assert.ok(seenRunsUrl.startsWith("https://api.github.com/repos/anki301004/Ankita-ai/"));
+    assert.equal(redirectHadAuth, false);
+    assert.equal(ok.status.available, true);
+    assert.equal(ok.status.verified, true);
+    assert.equal(ok.status.packageId, "com.ankita.companion");
+    assert.equal(JSON.stringify(ok.status).includes(fakeToken), false);
+  } finally {
+    if (prevRepo === undefined) delete process.env.ANKITA_REPO;
+    else process.env.ANKITA_REPO = prevRepo;
+    if (prevTok === undefined) delete process.env.ANKITA_GITHUB_TOKEN;
+    else process.env.ANKITA_GITHUB_TOKEN = prevTok;
+    if (prevLegacyRepo === undefined) delete process.env.GITHUB_REPO;
+    else process.env.GITHUB_REPO = prevLegacyRepo;
+    if (prevLegacyTok === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevLegacyTok;
+    clearApkReleaseCache();
+  }
 });

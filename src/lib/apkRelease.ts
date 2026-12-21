@@ -552,8 +552,8 @@ export async function resolveVerifiedCompanionApk(
   }
 
   // 2. GitHub Actions artifact lookup (server-side only; zero secrets in frontend)
-  const repo = sanitizeRepoSlug(process.env.GITHUB_REPO || "");
-  const token = (process.env.GITHUB_TOKEN || "").trim();
+  const repo = sanitizeRepoSlug(process.env.ANKITA_REPO || "");
+  const token = (process.env.ANKITA_GITHUB_TOKEN || "").trim();
   const workflowFile = sanitizeWorkflowFile(process.env.GITHUB_WORKFLOW_FILE || "");
   const artifactName =
     (process.env.GITHUB_APK_ARTIFACT_NAME || "").trim() || DEFAULT_ARTIFACT_NAME;
@@ -564,7 +564,7 @@ export async function resolveVerifiedCompanionApk(
         apkBuffer: null,
         status: emptyStatus(
           "not_configured",
-          "GitHub repository is not configured for direct APK delivery yet. Set GITHUB_REPO and GITHUB_TOKEN in Settings → Secrets (or place a built app-debug.apk in releases/app-debug.apk)."
+          "GitHub repository is not configured for direct APK delivery yet. Set ANKITA_REPO and ANKITA_GITHUB_TOKEN in Settings → Secrets (or place a built app-debug.apk in releases/app-debug.apk)."
         ),
       },
       30_000
@@ -577,7 +577,7 @@ export async function resolveVerifiedCompanionApk(
         apkBuffer: null,
         status: emptyStatus(
           "missing_token",
-          `GitHub Actions artifacts for ${repo} require a server-side GITHUB_TOKEN with actions:read permission to extract app-debug.apk automatically.`
+          `GitHub Actions artifacts for ${repo} require a server-side ANKITA_GITHUB_TOKEN with actions:read permission to extract app-debug.apk automatically.`
         ),
       },
       30_000

@@ -25,6 +25,11 @@ import {
   type ProviderCostClass,
   type ProviderTemplateId,
 } from "./src/server/apiManager.ts";
+import {
+  APK_DOWNLOAD_FILENAME,
+  EXPECTED_ANKITA_PACKAGE_ID,
+  resolveVerifiedCompanionApk,
+} from "./src/lib/apkRelease.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -3717,6 +3722,17 @@ function collectCompanionFiles(
   }
 }
 
+function isValidZipBuffer(buf: Buffer): boolean {
+  if (buf.length < 22) return false;
+  const sig = buf.readUInt32LE(0);
+  if (sig !== 0x04034b50 && sig !== 0x06054b50) return false;
+  const searchStart = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= searchStart; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) return true;
+  }
+  return false;
+}
+
 app.get("/api/companion/download", (_req, res) => {
   try {
     const companionDir = path.resolve(__dirname, "android-companion");
@@ -3726,19 +3742,124 @@ app.get("/api/companion/download", (_req, res) => {
     }
     const entries: Array<{ name: string; data: Buffer }> = [];
     collectCompanionFiles(companionDir, companionDir, entries);
+    if (entries.length === 0) {
+      res.status(500).json({ error: "Android companion project folder is empty." });
+      return;
+    }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     const zipBuffer = buildZipArchive(entries);
+    if (!isValidZipBuffer(zipBuffer)) {
+      res.status(500).json({ error: "Generated ZIP archive failed integrity verification." });
+      return;
+    }
+    res.removeHeader("ETag");
     res.setHeader("Content-Type", "application/zip");
     res.setHeader(
       "Content-Disposition",
-      'attachment; filename="ankita-gesture-companion.zip"'
+      "attachment; filename=\"ankita-gesture-companion.zip\"; filename*=UTF-8''ankita-gesture-companion.zip"
     );
     res.setHeader("Content-Length", String(zipBuffer.length));
-    res.setHeader("Cache-Control", "no-store");
-    res.send(zipBuffer);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader(
+      "Cache-Control",
+      "no-store, no-cache, must-revalidate, private"
+    );
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.status(200).end(zipBuffer);
   } catch (err) {
     console.error("Companion ZIP download error:", err);
     res.status(500).json({ error: "Could not package Android companion project." });
+  }
+});
+
+// Direct verified Android APK status & download (extracts app-debug.apk from GitHub Actions artifact
+// or optional local releases/app-debug.apk; never falls back to source ZIP or artifact ZIP).
+app.get("/api/companion/apk/status", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  try {
+    const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
+    const resolved = await resolveVerifiedCompanionApk({
+      projectRoot: __dirname,
+      forceRefresh,
+    });
+    res.json(resolved.status);
+  } catch (err) {
+    console.error("Companion APK status error:", err);
+    res.status(500).json({
+      available: false,
+      verified: false,
+      status: "upstream_error",
+      packageId: null,
+      expectedPackageId: EXPECTED_ANKITA_PACKAGE_ID,
+      fileName: APK_DOWNLOAD_FILENAME,
+      sizeBytes: 0,
+      sha256: null,
+      source: "none",
+      runId: null,
+      runUrl: null,
+      buildConclusion: null,
+      updatedAt: null,
+      error: "Could not check APK release status.",
+    });
+  }
+});
+
+app.get("/api/companion/apk/download", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  try {
+    const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
+    const resolved = await resolveVerifiedCompanionApk({
+      projectRoot: __dirname,
+      forceRefresh,
+    });
+    if (
+      !resolved.status.available ||
+      !resolved.status.verified ||
+      resolved.status.packageId !== EXPECTED_ANKITA_PACKAGE_ID ||
+      !resolved.apkBuffer
+    ) {
+      const httpCode =
+        resolved.status.status === "wrong_package" ||
+        resolved.status.status === "invalid_apk"
+          ? 409
+          : resolved.status.status === "build_in_progress"
+          ? 503
+          : 404;
+      res.status(httpCode).json({
+        error:
+          resolved.status.error ||
+          "Verified Android APK is not available yet. No source ZIP was sent.",
+        status: resolved.status.status,
+        runUrl: resolved.status.runUrl,
+      });
+      return;
+    }
+
+    const apkBuffer = resolved.apkBuffer;
+    res.removeHeader("ETag");
+    res.setHeader("Content-Type", "application/vnd.android.package-archive");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${APK_DOWNLOAD_FILENAME}"; filename*=UTF-8''${APK_DOWNLOAD_FILENAME}`
+    );
+    res.setHeader("Content-Length", String(apkBuffer.length));
+    res.setHeader("X-Ankita-Package-Id", EXPECTED_ANKITA_PACKAGE_ID);
+    if (resolved.status.sha256) {
+      res.setHeader("X-Ankita-Apk-Sha256", resolved.status.sha256);
+    }
+    res.status(200).end(apkBuffer);
+  } catch (err) {
+    console.error("Companion APK download error:", err);
+    res.status(500).json({
+      error: "Could not serve verified Android APK.",
+      status: "upstream_error",
+    });
   }
 });
 

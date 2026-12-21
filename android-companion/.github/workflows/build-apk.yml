@@ -55,6 +55,30 @@ jobs:
       - name: Run unit tests & build Debug APK
         run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
 
+      - name: Verify APK integrity & package ID
+        shell: bash
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::Debug APK missing or empty at $APK_PATH"
+            exit 1
+          fi
+          unzip -t "$APK_PATH" > /dev/null
+          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          if [ ! -x "$AAPT2" ]; then
+            echo "::error::aapt2 not found at $AAPT2"
+            exit 1
+          fi
+          BADGING="$("$AAPT2" dump badging "$APK_PATH")"
+          echo "$BADGING" | head -n 5
+          if ! echo "$BADGING" | grep -q "package: name='com.ankita.companion'"; then
+            echo "::error::Unexpected APK package ID — expected com.ankita.companion"
+            exit 1
+          fi
+          APK_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+          APK_SIZE="$(wc -c < "$APK_PATH" | tr -d ' ')"
+          echo "Verified app-debug.apk: package=com.ankita.companion size=${APK_SIZE}B sha256=$APK_SHA256"
+
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4

@@ -31,6 +31,12 @@ import {
   float32ToPcm16Base64,
   pcm16Base64ToFloat32,
 } from "../lib/audioPcm";
+import {
+  downloadCompanionApk,
+  downloadCompanionZip,
+  fetchCompanionApkStatus,
+  type CompanionApkStatus,
+} from "../lib/companionDownload";
 import { inferNextPrompt } from "../lib/nextPrompt";
 import {
   getFriendlyMicErrorMessage,
@@ -160,6 +166,11 @@ export function VoiceAgentPanel({
 }: VoiceAgentPanelProps) {
   const [status, setStatus] = useState<ConnectionState>("idle");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [apkStatus, setApkStatus] = useState<CompanionApkStatus | null>(null);
+  const [checkingApk, setCheckingApk] = useState(false);
+  const [downloadingApk, setDownloadingApk] = useState(false);
+  const [downloadingCompanion, setDownloadingCompanion] = useState(false);
+  const [companionDownloadError, setCompanionDownloadError] = useState<string | null>(null);
   const [liveMode, setLiveMode] = useState<LiveMode>("assistant");
   const [targetLang, setTargetLang] = useState("hi");
   const [thinkingLevel, setThinkingLevel] = useState<LiveThinkingOption>("minimal");
@@ -249,6 +260,22 @@ export function VoiceAgentPanel({
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!bridgePairCode) return;
+    let active = true;
+    setCheckingApk(true);
+    void fetchCompanionApkStatus()
+      .then((res) => {
+        if (active) setApkStatus(res);
+      })
+      .finally(() => {
+        if (active) setCheckingApk(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [bridgePairCode]);
 
   const stopVision = () => {
     if (videoTimerRef.current) {
@@ -911,6 +938,52 @@ export function VoiceAgentPanel({
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadCompanionApk = async () => {
+    if (downloadingApk || checkingApk) return;
+    setCompanionDownloadError(null);
+
+    if (!apkStatus?.available || !apkStatus.verified) {
+      setCheckingApk(true);
+      try {
+        const latest = await fetchCompanionApkStatus({ forceRefresh: true });
+        setApkStatus(latest);
+        if (!latest.available || !latest.verified) {
+          setCompanionDownloadError(
+            latest.error ||
+              "Verified Android APK is not available yet. Run the GitHub Actions build first."
+          );
+          return;
+        }
+      } finally {
+        setCheckingApk(false);
+      }
+    }
+
+    setDownloadingApk(true);
+    try {
+      const result = await downloadCompanionApk();
+      if (!result.ok) {
+        setCompanionDownloadError(result.error);
+      }
+    } finally {
+      setDownloadingApk(false);
+    }
+  };
+
+  const handleDownloadCompanionZip = async () => {
+    if (downloadingCompanion) return;
+    setCompanionDownloadError(null);
+    setDownloadingCompanion(true);
+    try {
+      const result = await downloadCompanionZip();
+      if (!result.ok) {
+        setCompanionDownloadError(result.error);
+      }
+    } finally {
+      setDownloadingCompanion(false);
+    }
+  };
+
   const handleSendAllDictationToChat = () => {
     const text = transcript
       .filter((t) => t.role === "user")
@@ -1311,14 +1384,82 @@ export function VoiceAgentPanel({
                   <span>Copy</span>
                 </button>
               )}
-              <a
-                href="/api/companion/download"
-                download="ankita-gesture-companion.zip"
-                className="inline-flex items-center gap-1 rounded-md bg-[#0F5C6E]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#0F5C6E] hover:bg-[#0F5C6E]/20 dark:bg-[#22D3EE]/15 dark:text-[#22D3EE] dark:hover:bg-[#22D3EE]/25"
+              {apkStatus?.available &&
+              apkStatus.verified &&
+              apkStatus.packageId === apkStatus.expectedPackageId ? (
+                <button
+                  type="button"
+                  onClick={handleDownloadCompanionApk}
+                  disabled={downloadingApk}
+                  title={`Verified APK · ${apkStatus.packageId} · ${(
+                    apkStatus.sizeBytes /
+                    (1024 * 1024)
+                  ).toFixed(1)} MB`}
+                  className="inline-flex items-center gap-1 rounded-md bg-emerald-600/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-600/25 disabled:opacity-60 dark:bg-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/30"
+                >
+                  {downloadingApk ? (
+                    <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                  ) : (
+                    <Download className="h-2.5 w-2.5" />
+                  )}
+                  <span>{downloadingApk ? "Downloading..." : "Download APK"}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleDownloadCompanionApk}
+                  disabled={checkingApk || downloadingApk}
+                  className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-500/25 disabled:opacity-60 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/30"
+                >
+                  {checkingApk ? (
+                    <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                  ) : (
+                    <Download className="h-2.5 w-2.5" />
+                  )}
+                  <span>{checkingApk ? "Verifying APK..." : "APK Status"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleDownloadCompanionZip}
+                disabled={downloadingCompanion}
+                title="Download Android source project ZIP for GitHub Actions build"
+                className="inline-flex items-center gap-1 rounded-md border border-[#DDE2E8] px-1.5 py-0.5 text-[10px] font-medium text-[#525C6E] hover:text-[#141923] disabled:opacity-60 dark:border-[#1E2940] dark:text-[#94A3B8] dark:hover:text-[#EDF2FA]"
               >
-                <Download className="h-2.5 w-2.5" />
-                <span>App (.zip)</span>
-              </a>
+                {downloadingCompanion ? (
+                  <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                ) : (
+                  <Download className="h-2.5 w-2.5" />
+                )}
+                <span>{downloadingCompanion ? "Checking..." : "Source (.zip)"}</span>
+              </button>
+            </div>
+          )}
+
+          {apkStatus?.available &&
+            apkStatus.verified &&
+            apkStatus.packageId === apkStatus.expectedPackageId &&
+            !companionDownloadError && (
+              <p className="mt-1.5 text-center text-[10px] text-emerald-700 dark:text-emerald-300">
+                Verified installable APK ready · {apkStatus.packageId} ·{" "}
+                {(apkStatus.sizeBytes / (1024 * 1024)).toFixed(1)} MB
+              </p>
+            )}
+
+          {companionDownloadError && (
+            <div className="mt-2 w-full rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-center text-[11px] text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+              <p>{companionDownloadError}</p>
+              {apkStatus?.runUrl && (
+                <a
+                  href={apkStatus.runUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-1 inline-flex items-center gap-1 font-semibold underline"
+                >
+                  <span>Open GitHub Actions run</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
             </div>
           )}
 

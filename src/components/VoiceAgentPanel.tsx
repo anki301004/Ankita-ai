@@ -32,6 +32,10 @@ import {
   pcm16Base64ToFloat32,
 } from "../lib/audioPcm";
 import { inferNextPrompt } from "../lib/nextPrompt";
+import {
+  getFriendlyMicErrorMessage,
+  isVoiceStopCommand,
+} from "../lib/voiceCommands";
 import { AnkitaOrb } from "./AnkitaOrb";
 import type { ActionLink, AgentId, StudentProfile, WeakTopic } from "../types";
 
@@ -617,6 +621,13 @@ export function VoiceAgentPanel({
     setStatus("connecting");
 
     try {
+      // Ensure no overlapping browser speechSynthesis plays while Live Voice mic starts
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {
+        // Ignore unavailable speechSynthesis
+      }
+
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("Microphone is not supported in this browser.");
       }
@@ -765,8 +776,25 @@ export function VoiceAgentPanel({
           playPcmChunk(msg.audio);
         } else if (msg.type === "interim_transcript" && typeof msg.text === "string") {
           setInterimText(msg.text);
+          if (
+            modeToUse !== "transcribe" &&
+            !strictRef.current &&
+            isVoiceStopCommand(msg.text) &&
+            (activeSourcesRef.current.size > 0 || statusRef.current === "speaking")
+          ) {
+            interruptAssistant(true);
+          }
         } else if (msg.type === "transcript" && msg.text && msg.role) {
-          if (msg.role === "user") setInterimText("");
+          if (msg.role === "user") {
+            setInterimText("");
+            if (
+              modeToUse !== "transcribe" &&
+              !strictRef.current &&
+              isVoiceStopCommand(msg.text)
+            ) {
+              interruptAssistant(true);
+            }
+          }
           appendTranscript(msg.role, msg.text, undefined, true);
         } else if (msg.type === "interaction_status") {
           setIsDeepThinking(msg.status === "in_progress");
@@ -817,8 +845,7 @@ export function VoiceAgentPanel({
         setStatus((prev) => (prev === "error" ? "error" : "idle"));
       };
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : "Microphone permission denied.";
+      const msg = getFriendlyMicErrorMessage(err);
       setErrorMsg(msg);
       setStatus("error");
       cleanup();
@@ -834,6 +861,12 @@ export function VoiceAgentPanel({
     e.preventDefault();
     const clean = typedText.trim();
     if (!clean) return;
+    if (isVoiceStopCommand(clean)) {
+      interruptAssistant(true);
+      appendTranscript("user", clean);
+      setTypedText("");
+      return;
+    }
     if (wsRef.current?.readyState !== WebSocket.OPEN) return;
     if (activeSourcesRef.current.size > 0 || statusRef.current === "speaking") {
       interruptAssistant(false);

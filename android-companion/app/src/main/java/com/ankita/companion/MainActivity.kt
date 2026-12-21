@@ -1,7 +1,6 @@
 package com.ankita.companion
 
 import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -9,7 +8,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -125,17 +123,31 @@ private fun GestureCompanionScreen() {
     val isConnected by GestureAccessibilityService.isConnected.collectAsState()
     val screenSize by GestureAccessibilityService.screenSizePx.collectAsState()
     val wakeRunning by WakeWordService.isRunning.collectAsState()
+    val wakeEngineState by WakeWordService.engineState.collectAsState()
+    val wakeModelInstalled by WakeWordService.modelInstalled.collectAsState()
     val wakeStatus by WakeWordService.status.collectAsState()
     val wakeLastHeard by WakeWordService.lastHeard.collectAsState()
     val wakeLastReply by WakeWordService.lastReply.collectAsState()
+    val pendingConfirmations by ActionConfirmationManager.pending.collectAsState()
+    val automationHistory by AutomationHistoryManager.records.collectAsState()
+    var permSnapshot by remember { mutableStateOf(PermissionManager.snapshot(context)) }
+    var pendingPttAction by remember { mutableStateOf(false) }
 
     val wakePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
+        permSnapshot = PermissionManager.snapshot(context)
         val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            PermissionManager.hasRecordAudio(context)
         if (micGranted) {
-            WakeWordService.start(context)
+            if (pendingPttAction) {
+                pendingPttAction = false
+                WakeWordService.listenSingleCommand(context, "en-IN")
+            } else {
+                WakeWordService.start(context)
+            }
+        } else {
+            pendingPttAction = false
         }
     }
     val activePackage by GestureAccessibilityService.activePackageName.collectAsState()
@@ -172,11 +184,13 @@ private fun GestureCompanionScreen() {
         onDispose { bridgeClient.stop() }
     }
 
-    // Refresh service enabled state every time user returns from Android Accessibility Settings
+    // Refresh service & permission state every time user returns from Android Settings
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 isSettingEnabled = AccessibilityStatusHelper.isServiceEnabled(context)
+                permSnapshot = PermissionManager.snapshot(context)
+                ActionConfirmationManager.pruneExpired()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -314,8 +328,8 @@ private fun GestureCompanionScreen() {
                 }
             }
 
-            // Background Wake Word ("Ankita") Foreground Service Card
-            SectionCard(title = "Background Wake Word (\"Ankita\")") {
+            // Voice & Wake Word ("Hey ANKITA") Honest Local Standby Card
+            SectionCard(title = "Voice & Wake Word (\"Hey ANKITA\")") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -323,10 +337,18 @@ private fun GestureCompanionScreen() {
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (wakeRunning) "● Active in background" else "○ Off",
+                            text = when {
+                                wakeRunning && wakeModelInstalled -> "● Local Standby Active"
+                                wakeRunning -> "◐ Service Ready (Awaiting ONNX Model)"
+                                else -> "○ Standby Off"
+                            },
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (wakeRunning) SuccessGreen else TextSecondary
+                            color = when {
+                                wakeRunning && wakeModelInstalled -> SuccessGreen
+                                wakeRunning -> WarnAmber
+                                else -> TextSecondary
+                            }
                         )
                         Text(
                             text = wakeStatus,
@@ -344,13 +366,10 @@ private fun GestureCompanionScreen() {
                                         add(Manifest.permission.POST_NOTIFICATIONS)
                                     }
                                 }
-                                val micOk = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.RECORD_AUDIO
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (micOk) {
+                                if (PermissionManager.hasRecordAudio(context)) {
                                     WakeWordService.start(context)
                                 } else {
+                                    pendingPttAction = false
                                     wakePermissionLauncher.launch(perms.toTypedArray())
                                 }
                             } else {
@@ -362,6 +381,44 @@ private fun GestureCompanionScreen() {
                             checkedTrackColor = CyanAccent
                         )
                     )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (PermissionManager.hasRecordAudio(context)) {
+                                WakeWordService.listenSingleCommand(context, "en-IN")
+                            } else {
+                                pendingPttAction = true
+                                wakePermissionLauncher.launch(
+                                    buildList {
+                                        add(Manifest.permission.RECORD_AUDIO)
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            add(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                    }.toTypedArray()
+                                )
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CyanAccent,
+                            contentColor = AmoledBg
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Talk Now", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = { WakeWordService.stop(context) },
+                        border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Emergency Stop", color = Color(0xFFF87171), fontSize = 12.sp)
+                    }
                 }
                 if (wakeLastHeard.isNotBlank()) {
                     Text(
@@ -379,10 +436,80 @@ private fun GestureCompanionScreen() {
                     )
                 }
                 Text(
-                    text = "Say \"Ankita\" or \"Hey Ankita\" even from other apps (e.g. \"Ankita torch on\", \"Ankita battery\", \"Ankita open YouTube\", \"Ankita scroll down\").",
+                    text = "Engine: ${wakeEngineState.name}. Zero cloud audio upload, zero fake SpeechRecognizer wake loop. Use Talk Now for Hindi/Hinglish/English commands (say \"Ruko\", \"Stop\", or \"Cancel\" to halt).",
                     fontSize = 11.sp,
                     color = TextSecondary
                 )
+            }
+
+            // Pending Action Confirmations (only shown when irreversible actions await approval)
+            if (pendingConfirmations.isNotEmpty()) {
+                SectionCard(title = "Confirm Action (${pendingConfirmations.size})") {
+                    pendingConfirmations.forEach { item ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SurfaceSubtle)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(text = item.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                            Text(text = item.details, fontSize = 11.sp, color = TextSecondary)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { ActionConfirmationManager.approve(item.id) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen, contentColor = AmoledBg),
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Approve", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                                OutlinedButton(
+                                    onClick = { ActionConfirmationManager.deny(item.id) },
+                                    border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f)),
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Deny", color = Color(0xFFF87171), fontSize = 12.sp) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Permissions & Redmi Pad 2 Pro (Android 12+) Readiness Card
+            SectionCard(title = "Permissions & Device Readiness (API ${permSnapshot.sdkInt})") {
+                Text(
+                    text = "• Microphone: ${if (permSnapshot.recordAudioGranted) "Granted" else "Not granted"}\n" +
+                        "• Notifications: ${if (permSnapshot.postNotificationsGranted) "Granted" else "Not granted"}\n" +
+                        "• Accessibility: ${if (permSnapshot.accessibilityBound) "Connected" else if (permSnapshot.accessibilityEnabled) "Enabled (toggle OFF/ON)" else "Off"}\n" +
+                        "• Battery Unrestricted: ${if (permSnapshot.ignoringBatteryOptimizations) "Yes" else "Optimized (may pause background)"}\n" +
+                        "• Notification Reader: ${if (permSnapshot.notificationListenerGranted) "Granted" else "Off (optional)"}",
+                    fontSize = 11.sp,
+                    lineHeight = 18.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = TextSecondary
+                )
+                Text(text = permSnapshot.foregroundServiceNotice, fontSize = 11.sp, color = WarnAmber)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { PermissionManager.openBatteryOptimizationSettings(context) },
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Battery", color = TextPrimary, fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { PermissionManager.openAppDetailsSettings(context) },
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("App Info", color = TextPrimary, fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = { PermissionManager.openNotificationListenerSettings(context) },
+                        border = BorderStroke(1.dp, BorderHairline),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Notif. Access", color = TextPrimary, fontSize = 11.sp) }
+                }
             }
 
             // Live Voice Bridge Pairing Card (Direct on-device + optional public remote URL)
@@ -835,6 +962,42 @@ private fun GestureCompanionScreen() {
                                     entry.contains("✕") -> Color(0xFFF87171)
                                     entry.contains("⚠") -> WarnAmber
                                     else -> TextSecondary
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Action Audit History (zero passwords/OTPs stored)
+            SectionCard(
+                title = "Action History (${automationHistory.size})",
+                trailing = {
+                    if (automationHistory.isNotEmpty()) {
+                        IconButton(onClick = { AutomationHistoryManager.clear() }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Clear history", tint = TextSecondary)
+                        }
+                    }
+                }
+            ) {
+                if (automationHistory.isEmpty()) {
+                    Text(
+                        text = "No phone actions recorded yet.",
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        automationHistory.take(15).forEach { entry ->
+                            Text(
+                                text = "${entry.timeLabel} [${entry.status.name}] ${entry.summary}",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = when (entry.status) {
+                                    AutomationStatus.EXECUTED, AutomationStatus.APPROVED -> SuccessGreen
+                                    AutomationStatus.BLOCKED_SECURITY -> WarnAmber
+                                    AutomationStatus.FAILED, AutomationStatus.DENIED -> Color(0xFFF87171)
+                                    AutomationStatus.PENDING_CONFIRMATION -> CyanAccent
                                 }
                             )
                         }

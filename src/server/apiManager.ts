@@ -115,6 +115,7 @@ export const PROVIDER_CATALOG: readonly ProviderTemplate[] = Object.freeze([
     defaultEndpoint: "https://api.groq.com/openai/v1/chat/completions",
     defaultModel: "llama-3.3-70b-versatile",
     suggestedModels: [
+      "openai/gpt-oss-120b",
       "llama-3.3-70b-versatile",
       "openai/gpt-oss-20b",
       "llama-3.1-8b-instant",
@@ -156,6 +157,7 @@ export const PROVIDER_CATALOG: readonly ProviderTemplate[] = Object.freeze([
       "https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/v1/chat/completions",
     defaultModel: "@cf/meta/llama-3.1-8b-instruct",
     suggestedModels: [
+      "@cf/zai-org/glm-4.7-flash",
       "@cf/meta/llama-3.1-8b-instruct",
       "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
       "@cf/meta/llama-3.2-3b-instruct",
@@ -445,7 +447,13 @@ export interface TextExecutionResult {
 // ---------------------------------------------------------------------------
 const VERIFIED_FREE_MODELS: Record<string, string[]> = {
   gemini: ["gemini-helium", "gemini-3.5-flash-lite"],
-  groq: ["llama-3.3-70b-versatile", "openai/gpt-oss-20b", "llama-3.1-8b-instant", "gemma2-9b-it"],
+  groq: [
+    "openai/gpt-oss-120b",
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
+    "gemma2-9b-it",
+  ],
   openrouter: [
     "openrouter/free",
     "meta-llama/llama-3.3-70b-instruct:free",
@@ -455,6 +463,7 @@ const VERIFIED_FREE_MODELS: Record<string, string[]> = {
     "deepseek/deepseek-r1-0528:free",
   ],
   cloudflare: [
+    "@cf/zai-org/glm-4.7-flash",
     "@cf/meta/llama-3.1-8b-instruct",
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "@cf/meta/llama-3.2-3b-instruct",
@@ -2392,7 +2401,7 @@ export class ZeroCostApiManager {
           picked.value,
           [{ role: "user", content: "Reply with: OK" }],
           0,
-          16,
+          128,
           new AbortController().signal,
           (chunk) => {
             output += chunk;

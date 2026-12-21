@@ -276,19 +276,39 @@ class GestureAccessibilityService : AccessibilityService() {
 
     /**
      * Clicks a visible on-screen button or item matching [label] (case-insensitive substring fallback).
+     * Hard-blocked on password, OTP, payment/banking, and system permission screens via [AccessibilityActionGuard].
      */
     fun clickNodeByText(label: String): Pair<Boolean, String> {
         val target = label.trim()
         if (target.isEmpty()) return Pair(false, "Empty button label")
+        val pkg = _activePackageName.value
+        val (labelAllowed, labelReason) = AccessibilityActionGuard.canClickLabel(pkg, target, null)
+        if (!labelAllowed) {
+            emitLog("⚠ $labelReason")
+            AutomationHistoryManager.record("click_text", "accessibility", labelReason, AutomationStatus.BLOCKED_SECURITY)
+            return Pair(false, labelReason)
+        }
         val root = rootInActiveWindow ?: return Pair(false, "No active window root available")
         val matches = root.findAccessibilityNodeInfosByText(target)
         for (node in matches) {
+            val (nodeAllowed, nodeReason) = AccessibilityActionGuard.canClickLabel(pkg, target, node)
+            if (!nodeAllowed) {
+                emitLog("⚠ $nodeReason")
+                AutomationHistoryManager.record("click_text", "accessibility", nodeReason, AutomationStatus.BLOCKED_SECURITY)
+                return Pair(false, nodeReason)
+            }
             var current: AccessibilityNodeInfo? = node
             var depth = 0
             while (current != null && depth < 5) {
                 if (current.isClickable && current.isEnabled) {
                     val ok = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     emitLog(if (ok) "✓ Clicked \"$target\"" else "✕ Failed click \"$target\"")
+                    AutomationHistoryManager.record(
+                        "click_text",
+                        "accessibility",
+                        if (ok) "Clicked \"$target\"" else "Click rejected by view",
+                        if (ok) AutomationStatus.EXECUTED else AutomationStatus.FAILED
+                    )
                     return Pair(ok, if (ok) "Clicked \"$target\"" else "Click rejected by view")
                 }
                 current = current.parent
@@ -302,6 +322,7 @@ class GestureAccessibilityService : AccessibilityService() {
     /**
      * Writes [text] into the currently focused or first editable field on screen.
      * Optionally submits the IME search/enter action on Android 11+ (API 30+).
+     * Hard-blocked on password, OTP, PIN, CAPTCHA, and banking/payment screens via [AccessibilityActionGuard].
      */
     fun typeText(text: String, submitSearch: Boolean = false): Pair<Boolean, String> {
         val root = rootInActiveWindow ?: return Pair(false, "No active window root available")
@@ -309,6 +330,14 @@ class GestureAccessibilityService : AccessibilityService() {
             ?.takeIf { it.isEditable }
             ?: findFirstEditableNode(root)
             ?: return Pair(false, "No focused or editable text field found on screen")
+
+        val pkg = _activePackageName.value
+        val (allowed, reason) = AccessibilityActionGuard.canTypeIntoNode(pkg, field)
+        if (!allowed) {
+            emitLog("⚠ $reason")
+            AutomationHistoryManager.record("type_text", "accessibility", reason, AutomationStatus.BLOCKED_SECURITY)
+            return Pair(false, reason)
+        }
 
         field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle().apply {
@@ -328,11 +357,17 @@ class GestureAccessibilityService : AccessibilityService() {
         }
 
         val summary = when {
-            ok && submitSearch -> "Typed & searched \"$text\""
-            ok -> "Typed \"$text\""
+            ok && submitSearch -> "Typed & searched (text length ${text.length})"
+            ok -> "Typed text (length ${text.length})"
             else -> "Could not insert text into field"
         }
         emitLog(if (ok) "✓ $summary" else "✕ $summary")
+        AutomationHistoryManager.record(
+            if (submitSearch) "search" else "type_text",
+            "accessibility",
+            summary,
+            if (ok) AutomationStatus.EXECUTED else AutomationStatus.FAILED
+        )
         return Pair(ok, summary)
     }
 

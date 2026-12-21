@@ -1,7 +1,10 @@
 /**
- * Cross-device wake-word detector for "Ankita" / "Hey Ankita" / "Okay Ankita" / "अंकिता".
+ * Cross-device wake-word detector prioritizing "Hey ANKITA" along with
+ * "Ankita" / "Okay Ankita" / "Suno Ankita" / "अंकिता".
  * Uses pure matching (no network / zero quota) so it works offline too.
  */
+
+export const PREFERRED_WAKE_PHRASE = "Hey ANKITA";
 
 export interface WakeMatch {
   triggered: boolean;
@@ -23,18 +26,18 @@ export function matchWakeWord(rawTranscript: string): WakeMatch {
 
   // Matches optional greeting prefix + Ankita (Latin phonetic variants or Devanagari)
   const wakeRegex =
-    /(?:^|[\s,.!?])((?:hey|hay|hi|hello|ok|okay|oye|suno|sun|namaste|हे|हाय|हेलो|ओके|सुनो|अरे)\s+)?(ankita|ankeeta|ankitha|an\s+kita|ankit\s*a|अंकिता|अंकित\s*आ)(?:[\s,.:;!?-]+|$)/i;
+    /(?:^|[\s,.!?])((?:hey|hay|hi|hello|ok|okay|oye|suno|sun|namaste|हे|हाय|हेलो|ओके|सुनो|अरे)\s+)?(ankita|ankeeta|ankitha|an\s+kita|ankit\s*a|अंकिता|अंकित\s*आ)(?:[\s,.:;!?।-]+|$)/i;
 
   const match = wakeRegex.exec(original);
   if (!match) {
     return { triggered: false, command: "", matchedPhrase: "" };
   }
 
-  const matchedPhrase = match[0].replace(/^[\s,.!?]+|[\s,.:;!?-]+$/g, "").trim();
+  const matchedPhrase = match[0].replace(/^[\s,.!?]+|[\s,.:;!?।-]+$/g, "").trim();
   const afterIndex = match.index + match[0].length;
   const trailing = original
     .slice(afterIndex)
-    .replace(/^[\s,.:;!?-]+/, "")
+    .replace(/^[\s,.:;!?।-]+/, "")
     .trim();
 
   return {

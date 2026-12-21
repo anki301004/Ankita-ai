@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isVoiceStopCommand } from "../lib/voiceCommands";
 import {
   isSpeechRecognitionSupported,
   matchWakeWord,
   playWakeChime,
+  PREFERRED_WAKE_PHRASE,
 } from "../lib/wakeWord";
 
 interface SpeechRecAlt {
@@ -45,21 +47,29 @@ interface UseWakeWordOptions {
   enabled: boolean;
   paused: boolean;
   lang: string;
+  /** Cooldown (ms) after ANKITA finishes speaking before re-arming mic, preventing self-triggering */
+  resumeCooldownMs?: number;
   onWakeCommand: (command: string) => void;
+  onStopCommand?: () => void;
   onWakeArmedChange?: (armed: boolean, partialText: string) => void;
   onPermissionDenied?: (message: string) => void;
 }
 
 /**
- * Continuous, hands-free wake-word listener for "Ankita" / "Hey Ankita" / "अंकिता".
- * Automatically restarts on browser silence timeouts and pauses while Ankita is speaking
- * or Live Voice is active so she never triggers herself.
+ * Browser foreground wake-word listener for "Hey ANKITA" / "Ankita" / "अंकिता".
+ * NOTE: Uses the browser Web Speech API (requires active tab & internet in Chrome).
+ * True offline/background wake word belongs in the native Android companion's
+ * WakeWordEngine (openWakeWord / Sherpa-ONNX KWS).
+ * Automatically pauses while Ankita is speaking or Live Voice is active and applies
+ * a post-TTS cooldown so she never triggers from her own speaker output.
  */
 export function useWakeWord({
   enabled,
   paused,
   lang,
+  resumeCooldownMs = 1500,
   onWakeCommand,
+  onStopCommand,
   onWakeArmedChange,
   onPermissionDenied,
 }: UseWakeWordOptions) {
@@ -70,19 +80,26 @@ export function useWakeWord({
 
   const recognitionRef = useRef<SpeechRecLike | null>(null);
   const restartTimerRef = useRef<number | null>(null);
+  const cooldownTimerRef = useRef<number | null>(null);
   const armedTimerRef = useRef<number | null>(null);
   const armedRef = useRef(false);
   const shouldRunRef = useRef(false);
+  const wasPausedRef = useRef(paused);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const lastTriggerAtRef = useRef(0);
 
   const onWakeCommandRef = useRef(onWakeCommand);
+  const onStopCommandRef = useRef(onStopCommand);
   const onWakeArmedChangeRef = useRef(onWakeArmedChange);
   const onPermissionDeniedRef = useRef(onPermissionDenied);
 
   useEffect(() => {
     onWakeCommandRef.current = onWakeCommand;
   }, [onWakeCommand]);
+
+  useEffect(() => {
+    onStopCommandRef.current = onStopCommand;
+  }, [onStopCommand]);
 
   useEffect(() => {
     onWakeArmedChangeRef.current = onWakeArmedChange;
@@ -143,6 +160,10 @@ export function useWakeWord({
       window.clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
     }
+    if (cooldownTimerRef.current) {
+      window.clearTimeout(cooldownTimerRef.current);
+      cooldownTimerRef.current = null;
+    }
     const rec = recognitionRef.current;
     recognitionRef.current = null;
     if (rec) {
@@ -157,6 +178,14 @@ export function useWakeWord({
     }
     setListening(false);
   }, []);
+
+  const emergencyStop = useCallback(() => {
+    shouldRunRef.current = false;
+    clearArmed();
+    stopRecognizer();
+    releaseWakeLock();
+    onStopCommandRef.current?.();
+  }, [clearArmed, stopRecognizer, releaseWakeLock]);
 
   const startRecognizer = useCallback(() => {
     if (!supported || !shouldRunRef.current) return;
@@ -194,19 +223,30 @@ export function useWakeWord({
         const cleanFinal = finalText.trim();
         const cleanInterim = interimText.trim();
 
-        // If already armed after saying "Ankita", capture the follow-up command
+        // If already armed after saying "Hey ANKITA", capture the follow-up command
         if (armedRef.current) {
           if (cleanFinal) {
             const stripped = matchWakeWord(cleanFinal);
             const commandToSend = stripped.triggered
               ? stripped.command || ""
               : cleanFinal;
+            if (commandToSend && isVoiceStopCommand(commandToSend)) {
+              lastTriggerAtRef.current = Date.now();
+              clearArmed();
+              onStopCommandRef.current?.();
+              return;
+            }
             if (commandToSend) {
               lastTriggerAtRef.current = Date.now();
               clearArmed();
               onWakeCommandRef.current(commandToSend);
             }
           } else if (cleanInterim) {
+            if (isVoiceStopCommand(cleanInterim)) {
+              clearArmed();
+              onStopCommandRef.current?.();
+              return;
+            }
             onWakeArmedChangeRef.current?.(true, cleanInterim);
           }
           return;
@@ -296,11 +336,23 @@ export function useWakeWord({
 
   useEffect(() => {
     const active = enabled && !paused && supported;
+    const resumingFromPause = wasPausedRef.current && !paused;
+    wasPausedRef.current = paused;
     shouldRunRef.current = active;
 
     if (active) {
-      startRecognizer();
       void requestWakeLock();
+      if (resumingFromPause && resumeCooldownMs > 0) {
+        // Cooldown prevents ANKITA's own speaker tail from re-triggering wake word
+        cooldownTimerRef.current = window.setTimeout(() => {
+          cooldownTimerRef.current = null;
+          if (shouldRunRef.current && !recognitionRef.current) {
+            startRecognizer();
+          }
+        }, resumeCooldownMs);
+      } else {
+        startRecognizer();
+      }
     } else {
       clearArmed();
       stopRecognizer();
@@ -315,6 +367,7 @@ export function useWakeWord({
     enabled,
     paused,
     supported,
+    resumeCooldownMs,
     startRecognizer,
     stopRecognizer,
     clearArmed,
@@ -379,6 +432,9 @@ export function useWakeWord({
     listening,
     armed,
     error,
+    preferredPhrase: PREFERRED_WAKE_PHRASE,
+    engineMode: "web_speech_foreground" as const,
     cancelArmed: clearArmed,
+    emergencyStop,
   };
 }

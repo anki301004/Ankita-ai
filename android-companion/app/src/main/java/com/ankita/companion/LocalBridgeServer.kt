@@ -115,6 +115,24 @@ object LocalBridgeServer {
                     return
                 }
 
+                if (method == "GET" && rawPath == "/permissions") {
+                    val json = PermissionManager.snapshot(service).toJson().toString()
+                    sendResponse(out, 200, "OK", json)
+                    return
+                }
+
+                if (method == "GET" && rawPath == "/history") {
+                    val json = JSONObject().put("items", AutomationHistoryManager.toJsonArray()).toString()
+                    sendResponse(out, 200, "OK", json)
+                    return
+                }
+
+                if (method == "GET" && rawPath == "/confirmations") {
+                    val json = JSONObject().put("pending", ActionConfirmationManager.toJsonArray()).toString()
+                    sendResponse(out, 200, "OK", json)
+                    return
+                }
+
                 if (method == "POST" && rawPath == "/execute") {
                     val safeLen = contentLength.coerceIn(0, 16_384)
                     val bodyChars = CharArray(safeLen)
@@ -211,6 +229,16 @@ object LocalBridgeServer {
                 val parts = text.split("|", limit = 2)
                 val secs = parts.getOrElse(0) { "60" }.toIntOrNull() ?: 60
                 service.setNativeTimer(secs, parts.getOrElse(1) { "" })
+            }
+            "navigate_maps" -> AndroidActionManager.openMapsNavigation(service, text, "local_bridge")
+            "share_text" -> AndroidActionManager.openShareSheet(service, text, source = "local_bridge")
+            "prepare_call" -> {
+                val parts = text.split("|", limit = 2)
+                AndroidActionManager.requestCallConfirmation(service, parts.getOrElse(0) { "" }, parts.getOrElse(1) { "" }, "local_bridge")
+            }
+            "prepare_message" -> {
+                val parts = text.split("|", limit = 2)
+                AndroidActionManager.requestMessageConfirmation(service, parts.getOrElse(0) { "" }, parts.getOrElse(1) { "" }, "local_bridge")
             }
             else -> Pair(false, "Unsupported action: $action")
         }

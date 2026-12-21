@@ -3,10 +3,13 @@ name: Build Ankita Gesture Companion APK
 on:
   push:
     branches: [main, master]
+  pull_request:
+    branches: [main, master]
   workflow_dispatch:
 
 jobs:
   build-apk:
+    name: Test & Build Debug APK
     runs-on: ubuntu-latest
 
     steps:
@@ -19,15 +22,32 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Gradle
+      - name: Set up Android SDK (API 35)
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK platform 35 & build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Run unit tests & build Debug APK
+        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Upload APK artifact
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ankita-companion-test-reports
+          if-no-files-found: ignore
+          path: app/build/reports/tests/testDebugUnitTest/**
+
+      - name: Upload Debug APK artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: ankita-gesture-companion-debug-apk

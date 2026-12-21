@@ -60,6 +60,11 @@ import {
 } from "./components/WakeAssistantOverlay";
 import { useWakeWord } from "./hooks/useWakeWord";
 import {
+  detectSpokenLanguage,
+  isVoiceStopCommand,
+  selectPreferredSpeechVoice,
+} from "./lib/voiceCommands";
+import {
   detectAgentMention,
   getAgentById,
   suggestAgentForMessage,
@@ -686,7 +691,15 @@ export default function App() {
     }
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(cleaned);
-    utterance.lang = /[\u0900-\u097F]/.test(cleaned) ? "hi-IN" : "en-IN";
+    const detected = detectSpokenLanguage(cleaned);
+    utterance.lang = detected.bcp47;
+    try {
+      const available = window.speechSynthesis.getVoices?.() || [];
+      const preferredVoice = selectPreferredSpeechVoice(available, detected.bcp47);
+      if (preferredVoice) utterance.voice = preferredVoice;
+    } catch {
+      // Fall back to default browser voice
+    }
     utterance.rate = 0.98;
     const finish = () => {
       if (speakFallbackTimerRef.current) {
@@ -2868,13 +2881,29 @@ export default function App() {
     showToast("Exported chat as Markdown");
   };
 
-  // Wake-word ("Ankita" / "Hey Ankita") hands-free listener
+  // Wake-word ("Hey ANKITA" / "Ankita") foreground browser listener
   const wakeLang = profile.language === "hindi" ? "hi-IN" : "en-IN";
   const wakeWord = useWakeWord({
     enabled: wakeModeActive,
     paused: voiceOpen || isStreaming || speakingId !== null,
     lang: wakeLang,
+    resumeCooldownMs: 1800,
+    onStopCommand: () => {
+      handleStopSpeak();
+      setWakePhase("idle");
+      setWakeHeardText("");
+      setWakeReplyText("");
+      showToast("Stopped");
+    },
     onWakeCommand: (command) => {
+      if (isVoiceStopCommand(command)) {
+        handleStopSpeak();
+        setWakePhase("idle");
+        setWakeHeardText("");
+        setWakeReplyText("");
+        showToast("Stopped");
+        return;
+      }
       void handleSend(command, undefined, true);
     },
     onWakeArmedChange: (isArmed, partialText) => {

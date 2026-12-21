@@ -187,7 +187,7 @@ object PairingCredentialUtils {
         val apiIdx = cleaned.indexOf("/api/")
         if (apiIdx > 8) cleaned = cleaned.substring(0, apiIdx)
         cleaned = cleaned.substringBefore("?").substringBefore("#").trimEnd('/')
-        if (cleaned == "https://" || cleaned == "http://") return ""
+        if (cleaned.equals("https:", ignoreCase = true) || cleaned.equals("http:", ignoreCase = true)) return ""
         return cleaned
     }
 

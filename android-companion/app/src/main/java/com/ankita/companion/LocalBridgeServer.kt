@@ -157,6 +157,7 @@ object LocalBridgeServer {
                 if (method == "GET" && rawPath == "/ping") {
                     val (w, h) = service.getScreenSizePx()
                     val bound = GestureAccessibilityService.isConnected.value
+                    val ctrl = AutomationControlState.state.value
                     val json = JSONObject().apply {
                         put("ok", true)
                         put("connected", bound)
@@ -164,6 +165,9 @@ object LocalBridgeServer {
                         put("screen", "${w}x${h}")
                         put("mode", "local_loopback")
                         put("lastClientSeenMs", lastClientSeenMs.get())
+                        put("automationPaused", ctrl.paused)
+                        put("emergencyStopped", ctrl.emergencyStopped)
+                        put("automationStateReason", ctrl.reason)
                     }.toString()
                     sendResponse(out, 200, "OK", json)
                     return
@@ -234,24 +238,45 @@ object LocalBridgeServer {
                     val lang = body.optString("lang", "en-IN").ifBlank { "en-IN" }
                     val res = when (cmd) {
                         "start" -> {
-                            val ok = WakeWordService.startLiveSession(service, lang)
-                            ActionResult(ok, if (ok) AutomationErrorCode.NONE else AutomationErrorCode.ACTION_REJECTED, if (ok) "Live overlay session started" else "Microphone permission required")
+                            val gate = AutomationControlState.checkExecutionAllowed("voice_start")
+                            if (!gate.ok) {
+                                gate
+                            } else {
+                                val ok = WakeWordService.startLiveSession(service, lang)
+                                ActionResult(ok, if (ok) AutomationErrorCode.NONE else AutomationErrorCode.ACTION_REJECTED, if (ok) "Live overlay session started" else "Microphone permission required")
+                            }
                         }
                         "mute" -> {
-                            WakeWordService.toggleMute(service)
-                            ActionResult(true, AutomationErrorCode.NONE, "Toggled mute")
+                            val currentlyMuted = LiveVoiceStateStore.snapshot.value.muted
+                            val gate = if (currentlyMuted) AutomationControlState.checkExecutionAllowed("voice_unmute") else null
+                            if (gate != null && !gate.ok) {
+                                gate
+                            } else {
+                                WakeWordService.toggleMute(service)
+                                ActionResult(true, AutomationErrorCode.NONE, if (currentlyMuted) "Unmute requested" else "Mute requested")
+                            }
                         }
                         "pause" -> {
-                            WakeWordService.togglePause(service)
-                            ActionResult(true, AutomationErrorCode.NONE, "Toggled pause")
+                            val currentlyPaused = LiveVoiceStateStore.snapshot.value.paused
+                            val gate = if (currentlyPaused) AutomationControlState.checkExecutionAllowed("voice_resume") else null
+                            if (gate != null && !gate.ok) {
+                                gate
+                            } else {
+                                WakeWordService.togglePause(service)
+                                ActionResult(true, AutomationErrorCode.NONE, if (currentlyPaused) "Resume requested" else "Pause requested")
+                            }
                         }
                         "stop" -> {
                             WakeWordService.cancelSpeech(service)
                             ActionResult(true, AutomationErrorCode.NONE, "Stopped AI speech")
                         }
                         "overlay_show" -> {
-                            WakeWordService.showOverlay(service)
-                            ActionResult(true, AutomationErrorCode.NONE, "Overlay show requested")
+                            if (AutomationControlState.isEmergencyStopped()) {
+                                ActionResult(false, AutomationErrorCode.SECURITY_BLOCKED, "Overlay blocked by Emergency Stop.")
+                            } else {
+                                WakeWordService.showOverlay(service)
+                                ActionResult(true, AutomationErrorCode.NONE, "Overlay show requested")
+                            }
                         }
                         "overlay_hide" -> {
                             WakeWordService.hideOverlay(service)
@@ -333,6 +358,17 @@ object LocalBridgeServer {
                 message = "Duplicate command skipped",
                 diagnostics = "id=$id"
             )
+        }
+        val gate = AutomationControlState.checkExecutionAllowed(action)
+        if (!gate.ok) {
+            GestureAccessibilityService.emitLog(gate.formatLogLine("⚠"))
+            AutomationHistoryManager.record(
+                action = action,
+                source = "local_bridge",
+                summary = gate.message,
+                status = AutomationStatus.BLOCKED_SECURITY
+            )
+            return gate
         }
         if (!GestureAccessibilityService.isConnected.value) {
             GestureAccessibilityService.emitLog("✕ [BRIDGE_DISCONNECTED] Accessibility service unbound for $action")

@@ -62,6 +62,10 @@ class WakeWordService : Service() {
             networkAvailable = true
             mainHandler.post {
                 if (liveSessionActive && LiveVoiceStateStore.snapshot.value.state == LiveVoiceState.RECONNECTING) {
+                    if (AutomationControlState.isExecutionBlocked()) {
+                        if (AutomationControlState.isEmergencyStopped()) endLiveSessionAndStop()
+                        return@post
+                    }
                     syncLiveState(LiveVoiceState.LISTENING, "Network restored — listening")
                     if (!isMuted && !isPaused) scheduleNextListen(350L)
                 }
@@ -105,9 +109,11 @@ class WakeWordService : Service() {
             } else {
                 VoiceSessionManager.markTtsEnded(resumeStandby = running)
                 wakeEngine.setPaused(false)
-                if (liveSessionActive && !isPaused && !isMuted && !pausedBySystemInterruption) {
+                if (liveSessionActive && !isPaused && !isMuted && !pausedBySystemInterruption && !AutomationControlState.isExecutionBlocked()) {
                     syncLiveState(LiveVoiceState.LISTENING, "Listening...")
                     scheduleNextListen(550L)
+                } else if (liveSessionActive && AutomationControlState.isEmergencyStopped()) {
+                    endLiveSessionAndStop()
                 }
             }
         }
@@ -143,10 +149,12 @@ class WakeWordService : Service() {
                     VoiceSessionManager.setState(VoiceSessionState.ERROR, message)
                     _status.value = message
                     endLiveSessionAndStop()
-                } else if (liveSessionActive && !isMuted && !isPaused && !pausedBySystemInterruption) {
+                } else if (liveSessionActive && !isMuted && !isPaused && !pausedBySystemInterruption && !AutomationControlState.isExecutionBlocked()) {
                     // Gently continue turn-based listening after silence/no-match while session stays active.
                     syncLiveState(LiveVoiceState.LISTENING, message)
                     scheduleNextListen(950L)
+                } else if (liveSessionActive && AutomationControlState.isEmergencyStopped()) {
+                    endLiveSessionAndStop()
                 } else {
                     VoiceSessionManager.setState(VoiceSessionState.ERROR, message)
                     _status.value = message
@@ -168,6 +176,24 @@ class WakeWordService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START_LIVE_SESSION -> {
+                val gate = AutomationControlState.checkExecutionAllowed("voice_start")
+                if (!gate.ok) {
+                    if (AutomationControlState.isEmergencyStopped()) {
+                        endLiveSessionAndStop()
+                    } else if (!running) {
+                        stopSelf()
+                    }
+                    _status.value = gate.message
+                    LiveVoiceStateStore.update {
+                        it.copy(
+                            state = LiveVoiceState.ERROR,
+                            sessionActive = false,
+                            statusDetail = gate.message,
+                            errorMessage = gate.message
+                        )
+                    }
+                    return START_NOT_STICKY
+                }
                 if (!PermissionManager.hasRecordAudio(this)) {
                     syncLiveState(LiveVoiceState.ERROR, error = "Microphone permission required.")
                     _status.value = "Microphone permission required."
@@ -176,32 +202,47 @@ class WakeWordService : Service() {
                 if (!ensureForegroundStarted()) return START_NOT_STICKY
                 activeSpeechLang = intent.getStringExtra(EXTRA_LANG) ?: "en-IN"
                 startLiveSessionInternal()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_TOGGLE_MUTE -> {
                 if (liveSessionActive) toggleMuteInternal()
-                return if (running) START_STICKY else START_NOT_STICKY
+                return START_NOT_STICKY
             }
             ACTION_TOGGLE_PAUSE -> {
                 if (liveSessionActive) togglePauseInternal()
-                return if (running) START_STICKY else START_NOT_STICKY
+                return START_NOT_STICKY
             }
             ACTION_INTERRUPT_SPEECH, ACTION_CANCEL_SPEECH -> {
                 interruptSpeechInternal()
-                return if (running) START_STICKY else START_NOT_STICKY
+                return START_NOT_STICKY
             }
             ACTION_SHOW_OVERLAY -> {
+                if (AutomationControlState.isEmergencyStopped()) {
+                    overlayController.hide()
+                    _status.value = "Overlay blocked by Emergency Stop."
+                    return START_NOT_STICKY
+                }
                 if (overlayController.canDrawOverlay()) {
                     overlayController.show()
                     overlayController.render(LiveVoiceStateStore.snapshot.value)
                 }
-                return if (running) START_STICKY else START_NOT_STICKY
+                return START_NOT_STICKY
             }
             ACTION_HIDE_OVERLAY -> {
                 overlayController.hide()
-                return if (running) START_STICKY else START_NOT_STICKY
+                return START_NOT_STICKY
             }
             ACTION_LISTEN_COMMAND -> {
+                val gate = AutomationControlState.checkExecutionAllowed("listen_command")
+                if (!gate.ok) {
+                    if (AutomationControlState.isEmergencyStopped()) {
+                        endLiveSessionAndStop()
+                    } else if (!running) {
+                        stopSelf()
+                    }
+                    _status.value = gate.message
+                    return START_NOT_STICKY
+                }
                 if (!PermissionManager.hasRecordAudio(this)) {
                     _status.value = "Microphone permission required."
                     return START_NOT_STICKY
@@ -213,8 +254,19 @@ class WakeWordService : Service() {
                 val lang = intent.getStringExtra(EXTRA_LANG) ?: "en-IN"
                 activeSpeechLang = lang
                 speechManager.startSingleCommand(languageTag = lang, preferOffline = false)
-                return START_STICKY
+                return START_NOT_STICKY
             }
+        }
+
+        val standbyGate = AutomationControlState.checkExecutionAllowed("wake_standby")
+        if (!standbyGate.ok) {
+            if (AutomationControlState.isEmergencyStopped()) {
+                endLiveSessionAndStop()
+            } else if (!running) {
+                stopSelf()
+            }
+            _status.value = standbyGate.message
+            return START_NOT_STICKY
         }
 
         if (!PermissionManager.hasRecordAudio(this)) {
@@ -231,6 +283,12 @@ class WakeWordService : Service() {
             VoiceSessionManager.setState(VoiceSessionState.STANDBY)
             wakeEngine.start(
                 onDetected = { _ ->
+                    if (AutomationControlState.isExecutionBlocked()) {
+                        if (AutomationControlState.isEmergencyStopped()) {
+                            mainHandler.post { endLiveSessionAndStop() }
+                        }
+                        return@start
+                    }
                     ttsManager.stop()
                     speechManager.startSingleCommand(languageTag = activeSpeechLang, preferOffline = false)
                 },
@@ -247,7 +305,7 @@ class WakeWordService : Service() {
                 }
             )
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -314,14 +372,28 @@ class WakeWordService : Service() {
     }
 
     private fun toggleMuteInternal() {
-        isMuted = !isMuted
+        val targetMuted = !isMuted
         cancelAutoListen()
-        if (isMuted) {
+        if (targetMuted) {
+            isMuted = true
             speechManager.stopAndDestroy()
             LiveVoiceStateStore.setAudioLevel(0f)
             LiveVoiceStateStore.update { it.copy(muted = true) }
             syncLiveState(LiveVoiceState.MUTED, "Microphone muted")
         } else {
+            val gate = AutomationControlState.checkExecutionAllowed("voice_unmute")
+            if (!gate.ok) {
+                isMuted = true
+                if (AutomationControlState.isEmergencyStopped()) {
+                    endLiveSessionAndStop()
+                    _status.value = gate.message
+                } else {
+                    LiveVoiceStateStore.update { it.copy(muted = true) }
+                    syncLiveState(LiveVoiceState.PAUSED, gate.message)
+                }
+                return
+            }
+            isMuted = false
             LiveVoiceStateStore.update { it.copy(muted = false) }
             if (!isPaused && !pausedBySystemInterruption) {
                 syncLiveState(LiveVoiceState.LISTENING, "Listening...")
@@ -331,10 +403,11 @@ class WakeWordService : Service() {
     }
 
     private fun togglePauseInternal() {
-        isPaused = !isPaused
+        val targetPaused = !isPaused
         pausedBySystemInterruption = false
         cancelAutoListen()
-        if (isPaused) {
+        if (targetPaused) {
+            isPaused = true
             aiClient.cancelActiveRequest()
             LiveVoiceStateStore.nextTurnId()
             ttsManager.stop()
@@ -343,6 +416,19 @@ class WakeWordService : Service() {
             LiveVoiceStateStore.update { it.copy(paused = true) }
             syncLiveState(LiveVoiceState.PAUSED, "Conversation paused")
         } else {
+            val gate = AutomationControlState.checkExecutionAllowed("voice_resume")
+            if (!gate.ok) {
+                isPaused = true
+                if (AutomationControlState.isEmergencyStopped()) {
+                    endLiveSessionAndStop()
+                    _status.value = gate.message
+                } else {
+                    LiveVoiceStateStore.update { it.copy(paused = true) }
+                    syncLiveState(LiveVoiceState.PAUSED, gate.message)
+                }
+                return
+            }
+            isPaused = false
             LiveVoiceStateStore.update { it.copy(paused = false) }
             if (isMuted) {
                 syncLiveState(LiveVoiceState.MUTED, "Microphone muted")
@@ -361,6 +447,16 @@ class WakeWordService : Service() {
         ttsManager.stop()
         speechManager.stopAndDestroy()
         LiveVoiceStateStore.setAudioLevel(0f)
+        if (AutomationControlState.isExecutionBlocked()) {
+            val gate = AutomationControlState.checkExecutionAllowed("voice_interrupt")
+            if (AutomationControlState.isEmergencyStopped()) {
+                endLiveSessionAndStop()
+                _status.value = gate.message
+            } else {
+                syncLiveState(LiveVoiceState.PAUSED, gate.message)
+            }
+            return
+        }
         if (liveSessionActive && !isPaused && !isMuted && !pausedBySystemInterruption) {
             syncLiveState(LiveVoiceState.INTERRUPTED, "Stopped — listening")
             scheduleNextListen(220L)
@@ -399,6 +495,10 @@ class WakeWordService : Service() {
                 }
                 AudioInterruptionKind.CALL_ENDED,
                 AudioInterruptionKind.FOCUS_GAINED -> {
+                    if (AutomationControlState.isExecutionBlocked()) {
+                        if (AutomationControlState.isEmergencyStopped()) endLiveSessionAndStop()
+                        return@post
+                    }
                     if (pausedBySystemInterruption && !isPaused && !isMuted) {
                         pausedBySystemInterruption = false
                         syncLiveState(LiveVoiceState.LISTENING, "Audio focus restored — listening")
@@ -421,10 +521,36 @@ class WakeWordService : Service() {
         _lastHeard.value = transcript
         VoiceSessionManager.recordTranscript(transcript)
 
-        when (LiveVoiceStateStore.classifyVoiceIntent(transcript)) {
+        val intent = LiveVoiceStateStore.classifyVoiceIntent(transcript)
+        if (AutomationControlState.isExecutionBlocked() &&
+            !AutomationControlState.isVoiceIntentAllowedWhenBlocked(intent)
+        ) {
+            val gate = AutomationControlState.checkExecutionAllowed("voice_command")
+            if (AutomationControlState.isEmergencyStopped()) {
+                endLiveSessionAndStop()
+                _status.value = gate.message
+                LiveVoiceStateStore.update {
+                    it.copy(
+                        state = LiveVoiceState.ERROR,
+                        sessionActive = false,
+                        statusDetail = gate.message,
+                        errorMessage = gate.message
+                    )
+                }
+            } else {
+                syncLiveState(LiveVoiceState.PAUSED, gate.message)
+            }
+            return
+        }
+
+        when (intent) {
             VoiceControlIntent.END_SESSION -> {
-                ttsManager.speak("Okay, ending our voice session.", "en-IN")
-                mainHandler.postDelayed({ endLiveSessionAndStop() }, 900L)
+                if (AutomationControlState.isExecutionBlocked()) {
+                    endLiveSessionAndStop()
+                } else {
+                    ttsManager.speak("Okay, ending our voice session.", "en-IN")
+                    mainHandler.postDelayed({ endLiveSessionAndStop() }, 900L)
+                }
                 return
             }
             VoiceControlIntent.PAUSE -> {
@@ -480,6 +606,10 @@ class WakeWordService : Service() {
             mainHandler.post {
                 if (LiveVoiceStateStore.currentTurnId() != turnId) return@post
                 if (!running) return@post
+                if (AutomationControlState.isExecutionBlocked()) {
+                    if (AutomationControlState.isEmergencyStopped()) endLiveSessionAndStop()
+                    return@post
+                }
 
                 if (reply.ok && reply.text.isNotBlank()) {
                     LiveVoiceStateStore.update {
@@ -512,6 +642,12 @@ class WakeWordService : Service() {
         if (!liveSessionActive || isMuted || isPaused || pausedBySystemInterruption) return
         val runnable = Runnable {
             if (!liveSessionActive || isMuted || isPaused || pausedBySystemInterruption) return@Runnable
+            if (AutomationControlState.isExecutionBlocked()) {
+                if (AutomationControlState.isEmergencyStopped()) {
+                    endLiveSessionAndStop()
+                }
+                return@Runnable
+            }
             if (!PermissionManager.hasRecordAudio(this)) {
                 syncLiveState(LiveVoiceState.ERROR, error = "Microphone permission was revoked.")
                 endLiveSessionAndStop()
@@ -755,11 +891,22 @@ class WakeWordService : Service() {
         fun toggleMute(context: Context) = sendSimpleAction(context, ACTION_TOGGLE_MUTE)
         fun togglePause(context: Context) = sendSimpleAction(context, ACTION_TOGGLE_PAUSE)
         fun cancelSpeech(context: Context) = sendSimpleAction(context, ACTION_INTERRUPT_SPEECH)
-        fun showOverlay(context: Context) = sendSimpleAction(context, ACTION_SHOW_OVERLAY)
+        fun showOverlay(context: Context) {
+            if (AutomationControlState.isEmergencyStopped()) {
+                _status.value = "Overlay blocked by Emergency Stop."
+                return
+            }
+            sendSimpleAction(context, ACTION_SHOW_OVERLAY)
+        }
         fun hideOverlay(context: Context) = sendSimpleAction(context, ACTION_HIDE_OVERLAY)
         fun stop(context: Context) = sendSimpleAction(context, ACTION_END_SESSION)
 
         private fun dispatchForegroundAction(context: Context, action: String?, lang: String? = null): Boolean {
+            val gate = AutomationControlState.checkExecutionAllowed(action ?: "wake_standby")
+            if (!gate.ok) {
+                _status.value = gate.message
+                return false
+            }
             if (!PermissionManager.hasRecordAudio(context)) {
                 _status.value = "Microphone permission required."
                 _engineState.value = WakeEngineState.PERMISSION_DENIED

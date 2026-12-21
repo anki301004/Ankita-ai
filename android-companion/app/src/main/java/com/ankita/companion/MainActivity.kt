@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -53,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -73,6 +75,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -97,6 +102,16 @@ private val AnkitaDarkColors = darkColorScheme(
     onSurface = TextPrimary,
     outline = BorderHairline
 )
+
+/**
+ * Process-scoped holder so Activity recreation/rotation on tablets never cancels
+ * an active bridge polling loop or spawns duplicate concurrent pollers.
+ * Holds zero Activity Context references.
+ */
+private object BridgeClientHolder {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val client = CompanionBridgeClient(scope)
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -175,43 +190,134 @@ private fun GestureCompanionScreen() {
 
     var testPadTaps by remember { mutableIntStateOf(0) }
 
-    // Live Voice Bridge state (persisted locally)
-    val prefs = remember(context) {
-        context.getSharedPreferences("ankita_companion_prefs", android.content.Context.MODE_PRIVATE)
-    }
-    val bridgeClient = remember(scope) { CompanionBridgeClient(scope) }
+    // Secure Keystore-backed credentials (migrates existing ankita_companion_prefs automatically)
+    var storedCreds by remember(context) { mutableStateOf(SecureDeviceStore.load(context)) }
+    val controlState by AutomationControlState.state.collectAsState()
+    var deviceHealth by remember(context) { mutableStateOf(DeviceHealthProvider.readSnapshot(context)) }
+
+    val bridgeClient = remember { BridgeClientHolder.client }
     val bridgeRunning by bridgeClient.isRunning.collectAsState()
     val bridgeConnState by bridgeClient.connectionState.collectAsState()
     val bridgeStatus by bridgeClient.statusText.collectAsState()
-    var bridgeUrl by remember { mutableStateOf(prefs.getString("bridge_url", "https://") ?: "https://") }
-    var bridgePairCode by remember { mutableStateOf(prefs.getString("bridge_pair_code", "") ?: "") }
+    val bridgeDiagnostics by bridgeClient.diagnostics.collectAsState()
+    var bridgeUrl by remember {
+        mutableStateOf(storedCreds.bridgeUrl.ifBlank { "https://" })
+    }
+    var bridgePairCode by remember { mutableStateOf(storedCreds.pairCode) }
+    var pairingError by remember { mutableStateOf<String?>(null) }
     var quickActionText by remember { mutableStateOf("") }
+    var isResumed by remember { mutableStateOf(true) }
+    var localBridgeRunning by remember { mutableStateOf(LocalBridgeServer.isRunning()) }
+    var localBrowserConnected by remember { mutableStateOf(LocalBridgeServer.isBrowserConnected()) }
     val activity = context as? ComponentActivity
 
     DisposableEffect(bridgeClient, activity) {
         onDispose {
             // Preserve the bridge across screen rotation / split-screen resizing on tablets.
-            if (activity?.isChangingConfigurations != true) {
+            if (activity != null && activity.isFinishing && !activity.isChangingConfigurations) {
                 bridgeClient.stop()
             }
         }
     }
 
-    // Refresh service & permission state every time user returns from Android Settings
+    LaunchedEffect(isResumed) {
+        while (isResumed) {
+            localBridgeRunning = LocalBridgeServer.isRunning()
+            localBrowserConnected = LocalBridgeServer.isBrowserConnected()
+            delay(2_000L)
+        }
+    }
+
+    // Refresh service, permission & device health state every time user returns from Android Settings
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                isSettingEnabled = AccessibilityStatusHelper.isServiceEnabled(context)
-                permSnapshot = PermissionManager.snapshot(context)
-                ActionConfirmationManager.pruneExpired()
-                bridgeClient.ensureConnectedIfConfigured()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isResumed = true
+                    isSettingEnabled = AccessibilityStatusHelper.isServiceEnabled(context)
+                    permSnapshot = PermissionManager.snapshot(context)
+                    deviceHealth = DeviceHealthProvider.readSnapshot(context)
+                    localBridgeRunning = LocalBridgeServer.isRunning()
+                    localBrowserConnected = LocalBridgeServer.isBrowserConnected()
+                    ActionConfirmationManager.pruneExpired()
+                    bridgeClient.ensureConnectedIfConfigured()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    isResumed = false
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    fun triggerEmergencyStopAll() {
+        AutomationControlState.triggerEmergencyStop("Emergency Stop activated by user")
+        WakeWordService.stop(context)
+        bridgeClient.stop(silent = false)
+        val cancelled = ActionConfirmationManager.cancelAll("Cancelled by Emergency Stop")
+        GestureAccessibilityService.emitLog(
+            "⚠ [SECURITY_BLOCKED] Emergency Stop active — voice & bridge halted" +
+                if (cancelled > 0) " ($cancelled confirmation(s) cancelled)" else ""
+        )
+        AutomationHistoryManager.record(
+            action = "emergency_stop",
+            source = "user",
+            summary = "Emergency Stop activated — all automation blocked",
+            status = AutomationStatus.BLOCKED_SECURITY
+        )
+        deviceHealth = DeviceHealthProvider.readSnapshot(context)
+    }
+
+    fun revokeAndClearAll() {
+        WakeWordService.stop(context)
+        bridgeClient.revoke()
+        ActionConfirmationManager.cancelAll("Cancelled on connection revoke")
+        val revokeResult = SecureDeviceStore.revokeAndClear(context)
+        AutomationHistoryManager.clear()
+        GestureAccessibilityService.clearLogs()
+        AutomationControlState.resetForRevoke()
+        if (revokeResult.ok) {
+            storedCreds = PairingCredentialUtils.emptyRevokedState(SecureDeviceStore.getEncryptionStatus())
+            pairingError = null
+            bridgeUrl = "https://"
+            bridgePairCode = ""
+            GestureAccessibilityService.emitLog("⚠ Connection revoked and local data cleared")
+        } else {
+            val message = revokeResult.errorMessage ?: "Partial revoke failure — retry required."
+            storedCreds = storedCreds.copy(
+                encryptedAtRest = false,
+                encryptionStatus = message
+            )
+            pairingError = message
+            GestureAccessibilityService.emitLog("⚠ [PARTIAL_REVOKE] $message")
+        }
+        deviceHealth = DeviceHealthProvider.readSnapshot(context)
+    }
+
+    fun runDeviceControl(actionLabel: String, block: (GestureAccessibilityService) -> Unit) {
+        val gate = AutomationControlState.checkExecutionAllowed(actionLabel)
+        if (!gate.ok) {
+            GestureAccessibilityService.emitLog(gate.formatLogLine("⚠"))
+            return
+        }
+        val service = GestureAccessibilityService.instance
+        if (service == null || !isConnected) {
+            GestureAccessibilityService.emitLog(
+                "✕ Cannot run $actionLabel: Accessibility Service is not connected."
+            )
+            return
+        }
+        block(service)
+    }
+
     fun runWithOptionalDelay(actionLabel: String, block: (GestureAccessibilityService) -> Unit) {
+        val gate = AutomationControlState.checkExecutionAllowed(actionLabel)
+        if (!gate.ok) {
+            GestureAccessibilityService.emitLog(gate.formatLogLine("⚠"))
+            return
+        }
         val service = GestureAccessibilityService.instance
         if (service == null || !isConnected) {
             GestureAccessibilityService.emitLog(
@@ -225,39 +331,129 @@ private fun GestureCompanionScreen() {
         }
         scope.launch {
             for (sec in 2 downTo 1) {
+                if (AutomationControlState.isExecutionBlocked()) {
+                    countdownText = null
+                    GestureAccessibilityService.emitLog("⚠ $actionLabel cancelled (paused/stopped)")
+                    return@launch
+                }
                 countdownText = "Running $actionLabel in ${sec}s..."
                 delay(1000L)
             }
             countdownText = null
-            GestureAccessibilityService.instance?.let(block)
+            if (!AutomationControlState.isExecutionBlocked()) {
+                GestureAccessibilityService.instance?.let(block)
+            }
         }
     }
+
+    val automationEnabled = isSettingEnabled && isConnected && !controlState.isExecutionBlocked
 
     Scaffold(
         containerColor = AmoledBg
     ) { innerPadding ->
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .verticalScroll(scrollState)
-                .padding(horizontal = 16.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Header
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "Ankita Gesture Companion",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary
+            val isTabletWide = maxWidth >= 720.dp
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = if (isTabletWide) 24.dp else 16.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = "ANKITA Companion",
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Secure Android AI Agent · Accessibility, Voice Overlay & Device Control",
+                            fontSize = 13.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SurfaceSubtle)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "v${deviceHealth.appVersion}",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = CyanAccent
+                        )
+                    }
+                }
+
+                // Visible Microphone / Capture / Safety Banner
+                LiveActivityIndicatorBanner(
+                    controlState = controlState,
+                    liveVoice = liveVoice,
+                    wakeRunning = wakeRunning
                 )
-                Text(
-                    text = "Native Android AccessibilityService controller for programmatic tap, swipe, and scroll gestures.",
-                    fontSize = 13.sp,
-                    color = TextSecondary
+
+                // Phase 1 Security Center + Device Health (side-by-side on tablets)
+                ResponsiveDashboardPair(
+                    isWideScreen = isTabletWide,
+                    first = {
+                        SecurityCenterCard(
+                            controlState = controlState,
+                            encryptedAtRest = storedCreds.encryptedAtRest,
+                            encryptionStatus = storedCreds.encryptionStatus,
+                            deviceId = storedCreds.deviceId,
+                            onTogglePause = { paused ->
+                                AutomationControlState.setPaused(paused)
+                                GestureAccessibilityService.emitLog(
+                                    if (paused) "⚠ All automation paused by user"
+                                    else "✓ Automation resumed by user"
+                                )
+                                AutomationHistoryManager.record(
+                                    action = if (paused) "pause_all" else "resume_all",
+                                    source = "user",
+                                    summary = if (paused) "Paused all automation" else "Resumed automation",
+                                    status = AutomationStatus.EXECUTED
+                                )
+                            },
+                            onEmergencyStop = { triggerEmergencyStopAll() },
+                            onResumeFromEmergencyStop = {
+                                AutomationControlState.clearEmergencyStop()
+                                GestureAccessibilityService.emitLog("✓ Emergency Stop cleared by user")
+                                AutomationHistoryManager.record(
+                                    action = "emergency_resume",
+                                    source = "user",
+                                    summary = "Explicitly resumed after Emergency Stop",
+                                    status = AutomationStatus.EXECUTED
+                                )
+                            },
+                            onRevokeAndClear = { revokeAndClearAll() }
+                        )
+                    },
+                    second = {
+                        DeviceHealthCard(
+                            health = deviceHealth,
+                            onRefresh = {
+                                deviceHealth = DeviceHealthProvider.readSnapshot(context)
+                                permSnapshot = PermissionManager.snapshot(context)
+                            }
+                        )
+                    }
                 )
-            }
 
             // 1. Live Service Status Card
             val serviceActive = isSettingEnabled && isConnected
@@ -372,6 +568,7 @@ private fun GestureCompanionScreen() {
                     }
                     Switch(
                         checked = wakeRunning,
+                        enabled = !controlState.emergencyStopped || wakeRunning,
                         onCheckedChange = { shouldEnable ->
                             if (shouldEnable) {
                                 val perms = buildList {
@@ -416,6 +613,7 @@ private fun GestureCompanionScreen() {
                                 )
                             }
                         },
+                        enabled = !controlState.emergencyStopped,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = CyanAccent,
                             contentColor = AmoledBg
@@ -426,10 +624,7 @@ private fun GestureCompanionScreen() {
                         Text("Talk Now", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(
-                        onClick = {
-                            WakeWordService.stop(context)
-                            bridgeClient.stop()
-                        },
+                        onClick = { triggerEmergencyStopAll() },
                         border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f)),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.weight(1f)
@@ -520,6 +715,7 @@ private fun GestureCompanionScreen() {
                                 )
                             }
                         },
+                        enabled = !controlState.emergencyStopped || liveVoice.sessionActive,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (liveVoice.sessionActive) Color(0xFFEF4444) else PurpleAccent,
                             contentColor = TextPrimary
@@ -597,7 +793,18 @@ private fun GestureCompanionScreen() {
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Button(
-                                    onClick = { ActionConfirmationManager.approve(item.id) },
+                                    onClick = {
+                                        val gate = AutomationControlState.checkExecutionAllowed(item.action)
+                                        if (!gate.ok) {
+                                            GestureAccessibilityService.emitLog(gate.formatLogLine("⚠"))
+                                        } else {
+                                            val (ok, msg) = ActionConfirmationManager.approve(item.id)
+                                            if (!ok) {
+                                                GestureAccessibilityService.emitLog("⚠ Confirmation blocked: $msg")
+                                            }
+                                        }
+                                    },
+                                    enabled = !controlState.isExecutionBlocked,
                                     colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen, contentColor = AmoledBg),
                                     modifier = Modifier.weight(1f)
                                 ) { Text("Approve", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
@@ -612,42 +819,14 @@ private fun GestureCompanionScreen() {
                 }
             }
 
-            // Permissions & Redmi Pad 2 Pro (Android 12+) Readiness Card
-            SectionCard(title = "Permissions & Device Readiness (API ${permSnapshot.sdkInt})") {
-                Text(
-                    text = "• Microphone: ${if (permSnapshot.recordAudioGranted) "Granted" else "Not granted"}\n" +
-                        "• Notifications: ${if (permSnapshot.postNotificationsGranted) "Granted" else "Not granted"}\n" +
-                        "• Accessibility: ${if (permSnapshot.accessibilityBound) "Connected" else if (permSnapshot.accessibilityEnabled) "Enabled (toggle OFF/ON)" else "Off"}\n" +
-                        "• Battery Unrestricted: ${if (permSnapshot.ignoringBatteryOptimizations) "Yes" else "Optimized (may pause background)"}\n" +
-                        "• Floating Overlay: ${if (permSnapshot.overlayGranted) "Granted" else "Off (grant for floating orb)"}\n" +
-                        "• Notification Reader: ${if (permSnapshot.notificationListenerGranted) "Granted" else "Off (optional)"}",
-                    fontSize = 11.sp,
-                    lineHeight = 18.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = TextSecondary
-                )
-                Text(text = permSnapshot.foregroundServiceNotice, fontSize = 11.sp, color = WarnAmber)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { PermissionManager.openOverlaySettings(context) },
-                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.5f)),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Overlay", color = CyanAccent, fontSize = 11.sp) }
-                    OutlinedButton(
-                        onClick = { PermissionManager.openBatteryOptimizationSettings(context) },
-                        border = BorderStroke(1.dp, BorderHairline),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Battery", color = TextPrimary, fontSize = 11.sp) }
-                    OutlinedButton(
-                        onClick = { PermissionManager.openAppDetailsSettings(context) },
-                        border = BorderStroke(1.dp, BorderHairline),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("App Info", color = TextPrimary, fontSize = 11.sp) }
-                }
-            }
+            // Phase 1 Permission Center with clear per-permission rationale
+            PermissionDashboardCard(
+                permSnapshot = permSnapshot,
+                onOpenOverlaySettings = { PermissionManager.openOverlaySettings(context) },
+                onOpenBatterySettings = { PermissionManager.openBatteryOptimizationSettings(context) },
+                onOpenAppInfo = { PermissionManager.openAppDetailsSettings(context) },
+                onOpenNotificationListenerSettings = { PermissionManager.openNotificationListenerSettings(context) }
+            )
 
             // Live Voice Bridge Pairing Card (Direct on-device + optional public remote URL)
             SectionCard(title = "Pair with Ankita Talk Live") {
@@ -693,7 +872,10 @@ private fun GestureCompanionScreen() {
                 )
                 OutlinedTextField(
                     value = bridgeUrl,
-                    onValueChange = { bridgeUrl = it },
+                    onValueChange = {
+                        bridgeUrl = it
+                        pairingError = null
+                    },
                     label = { Text("Public Backend URL (optional, no AI Studio login)", fontSize = 11.sp) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -709,7 +891,10 @@ private fun GestureCompanionScreen() {
                 )
                 OutlinedTextField(
                     value = bridgePairCode,
-                    onValueChange = { bridgePairCode = it.uppercase().take(12) },
+                    onValueChange = {
+                        bridgePairCode = it.uppercase().take(12)
+                        pairingError = null
+                    },
                     label = { Text("Pair Code (from Talk Live)", fontSize = 12.sp) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -723,29 +908,70 @@ private fun GestureCompanionScreen() {
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
-                Button(
-                    onClick = {
-                        if (bridgeRunning) {
-                            bridgeClient.stop()
-                        } else {
-                            prefs.edit()
-                                .putString("bridge_url", bridgeUrl.trim())
-                                .putString("bridge_pair_code", bridgePairCode.trim().uppercase())
-                                .apply()
-                            bridgeClient.start(bridgeUrl, bridgePairCode)
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (bridgeRunning) Color(0xFFEF4444) else PurpleAccent,
-                        contentColor = TextPrimary
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+                if (PairingCredentialUtils.isPreviewRedirectHost(bridgeUrl)) {
                     Text(
-                        text = if (bridgeRunning) "Disconnect Remote Bridge" else "Connect Remote Bridge",
-                        fontWeight = FontWeight.SemiBold
+                        text = "Note: AI Studio preview URLs redirect Android clients to login. Use Direct Phone Mode (127.0.0.1:8765) on this device or a published public URL.",
+                        fontSize = 11.sp,
+                        color = WarnAmber
                     )
+                }
+                pairingError?.let { err ->
+                    Text(
+                        text = err,
+                        fontSize = 11.sp,
+                        color = Color(0xFFF87171)
+                    )
+                }
+                ConnectionDiagnosticsPanel(
+                    diagnostics = bridgeDiagnostics,
+                    storedPairCode = bridgePairCode,
+                    localBridgeRunning = localBridgeRunning,
+                    localBrowserConnected = localBrowserConnected
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (bridgeRunning) {
+                                bridgeClient.stop()
+                            } else {
+                                val saveResult = SecureDeviceStore.savePairing(context, bridgeUrl, bridgePairCode)
+                                if (saveResult.ok) {
+                                    pairingError = null
+                                    storedCreds = saveResult.credentials
+                                    bridgeUrl = saveResult.credentials.bridgeUrl.ifBlank { "https://" }
+                                    bridgePairCode = saveResult.credentials.pairCode
+                                    bridgeClient.start(bridgeUrl, bridgePairCode)
+                                } else {
+                                    pairingError = saveResult.errorMessage ?: "Could not save pairing credentials."
+                                }
+                            }
+                        },
+                        enabled = !controlState.emergencyStopped || bridgeRunning,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (bridgeRunning) Color(0xFFEF4444) else PurpleAccent,
+                            contentColor = TextPrimary
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1.4f)
+                    ) {
+                        Text(
+                            text = if (bridgeRunning) "Disconnect Bridge" else "Connect Bridge",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { bridgeClient.reconnectNow() },
+                        enabled = !controlState.emergencyStopped && bridgePairCode.length >= 4,
+                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Reconnect", color = CyanAccent, fontSize = 12.sp)
+                    }
                 }
             }
 
@@ -756,26 +982,26 @@ private fun GestureCompanionScreen() {
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { GestureAccessibilityService.instance?.setFlashlight("toggle") },
-                        enabled = serviceActive,
+                        onClick = { runDeviceControl("set_flashlight") { it.setFlashlight("toggle") } },
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
                         modifier = Modifier.weight(1f)
                     ) { Text("Torch", color = CyanAccent, fontSize = 12.sp) }
                     OutlinedButton(
-                        onClick = { GestureAccessibilityService.instance?.adjustDeviceVolume("down") },
-                        enabled = serviceActive,
+                        onClick = { runDeviceControl("set_volume") { it.adjustDeviceVolume("down") } },
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Vol -", color = TextPrimary, fontSize = 12.sp) }
                     OutlinedButton(
-                        onClick = { GestureAccessibilityService.instance?.adjustDeviceVolume("up") },
-                        enabled = serviceActive,
+                        onClick = { runDeviceControl("set_volume") { it.adjustDeviceVolume("up") } },
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Vol +", color = TextPrimary, fontSize = 12.sp) }
                     OutlinedButton(
-                        onClick = { GestureAccessibilityService.instance?.adjustDeviceVolume("mute") },
-                        enabled = serviceActive,
+                        onClick = { runDeviceControl("set_volume") { it.adjustDeviceVolume("mute") } },
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Mute", color = TextPrimary, fontSize = 12.sp) }
@@ -785,26 +1011,26 @@ private fun GestureCompanionScreen() {
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { GestureAccessibilityService.instance?.openNotificationsShade() },
-                        enabled = serviceActive,
+                        onClick = { runDeviceControl("open_notifications") { it.openNotificationsShade() } },
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Alerts", color = TextPrimary, fontSize = 11.sp) }
                     OutlinedButton(
-                        onClick = { GestureAccessibilityService.instance?.openQuickSettingsShade() },
-                        enabled = serviceActive,
+                        onClick = { runDeviceControl("open_quick_settings") { it.openQuickSettingsShade() } },
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Quick Set.", color = TextPrimary, fontSize = 11.sp) }
                     OutlinedButton(
-                        onClick = { GestureAccessibilityService.instance?.takeDeviceScreenshot() },
-                        enabled = serviceActive,
+                        onClick = { runDeviceControl("take_screenshot") { it.takeDeviceScreenshot() } },
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, PurpleAccent.copy(alpha = 0.6f)),
                         modifier = Modifier.weight(1f)
                     ) { Text("Shot", color = PurpleAccent, fontSize = 11.sp) }
                     OutlinedButton(
-                        onClick = { GestureAccessibilityService.instance?.lockDeviceScreen() },
-                        enabled = serviceActive,
+                        onClick = { runDeviceControl("lock_screen") { it.lockDeviceScreen() } },
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f)),
                         modifier = Modifier.weight(1f)
                     ) { Text("Lock", color = Color(0xFFEF4444), fontSize = 11.sp) }
@@ -837,7 +1063,7 @@ private fun GestureCompanionScreen() {
                         onClick = {
                             runWithOptionalDelay("typeText") { it.typeText(quickActionText, submitSearch = false) }
                         },
-                        enabled = serviceActive && quickActionText.isNotBlank(),
+                        enabled = automationEnabled && quickActionText.isNotBlank(),
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Write", color = TextPrimary) }
@@ -845,7 +1071,7 @@ private fun GestureCompanionScreen() {
                         onClick = {
                             runWithOptionalDelay("search") { it.searchOnScreen(quickActionText) }
                         },
-                        enabled = serviceActive && quickActionText.isNotBlank(),
+                        enabled = automationEnabled && quickActionText.isNotBlank(),
                         border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
                         modifier = Modifier.weight(1f)
                     ) { Text("Search", color = CyanAccent) }
@@ -853,7 +1079,7 @@ private fun GestureCompanionScreen() {
                         onClick = {
                             runWithOptionalDelay("clickText") { it.clickNodeByText(quickActionText) }
                         },
-                        enabled = serviceActive && quickActionText.isNotBlank(),
+                        enabled = automationEnabled && quickActionText.isNotBlank(),
                         border = BorderStroke(1.dp, PurpleAccent.copy(alpha = 0.6f)),
                         modifier = Modifier.weight(1f)
                     ) { Text("Tap Text", color = PurpleAccent) }
@@ -903,7 +1129,7 @@ private fun GestureCompanionScreen() {
                 ) {
                     Button(
                         onClick = { runWithOptionalDelay("scrollDown") { it.scrollDown() } },
-                        enabled = serviceActive,
+                        enabled = automationEnabled,
                         colors = ButtonDefaults.buttonColors(containerColor = SurfaceSubtle, contentColor = CyanAccent),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f)
@@ -914,7 +1140,7 @@ private fun GestureCompanionScreen() {
                     }
                     Button(
                         onClick = { runWithOptionalDelay("scrollUp") { it.scrollUp() } },
-                        enabled = serviceActive,
+                        enabled = automationEnabled,
                         colors = ButtonDefaults.buttonColors(containerColor = SurfaceSubtle, contentColor = CyanAccent),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f)
@@ -930,19 +1156,19 @@ private fun GestureCompanionScreen() {
                 ) {
                     OutlinedButton(
                         onClick = { runWithOptionalDelay("Back") { it.performBack() } },
-                        enabled = serviceActive,
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Back", color = TextPrimary) }
                     OutlinedButton(
                         onClick = { runWithOptionalDelay("Home") { it.performHome() } },
-                        enabled = serviceActive,
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Home", color = TextPrimary) }
                     OutlinedButton(
                         onClick = { runWithOptionalDelay("Recents") { it.performRecents() } },
-                        enabled = serviceActive,
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Recents", color = TextPrimary) }
@@ -968,7 +1194,7 @@ private fun GestureCompanionScreen() {
                             val y = tapY.toFloatOrNull() ?: return@Button
                             runWithOptionalDelay("tap") { it.tap(x, y) }
                         },
-                        enabled = serviceActive,
+                        enabled = automationEnabled,
                         colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = AmoledBg),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f)
@@ -983,7 +1209,7 @@ private fun GestureCompanionScreen() {
                             val y = tapY.toFloatOrNull() ?: return@OutlinedButton
                             runWithOptionalDelay("longPress") { it.longPress(x, y) }
                         },
-                        enabled = serviceActive,
+                        enabled = automationEnabled,
                         border = BorderStroke(1.dp, PurpleAccent.copy(alpha = 0.6f)),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f)
@@ -1019,7 +1245,7 @@ private fun GestureCompanionScreen() {
                         val dur = durationMs.toLongOrNull() ?: 350L
                         runWithOptionalDelay("swipe") { it.swipe(sx, sy, ex, ey, dur) }
                     },
-                    enabled = serviceActive,
+                    enabled = automationEnabled,
                     colors = ButtonDefaults.buttonColors(containerColor = PurpleAccent, contentColor = TextPrimary),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -1166,6 +1392,7 @@ private fun GestureCompanionScreen() {
             }
 
             Spacer(Modifier.height(12.dp))
+            }
         }
     }
 }

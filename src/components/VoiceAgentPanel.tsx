@@ -85,8 +85,10 @@ interface VoiceAgentPanelProps {
   initialStrictNoInterrupt?: boolean;
   autoStart?: boolean;
   bridgePairCode?: string;
+  bridgePairUrl?: string;
   bridgeOnline?: boolean;
   onCopyBridgeCode?: () => void;
+  onCopyBridgeUrl?: () => void;
   lastScreenAction?: {
     action: string;
     x?: number;
@@ -153,8 +155,10 @@ export function VoiceAgentPanel({
   initialStrictNoInterrupt = false,
   autoStart = false,
   bridgePairCode,
+  bridgePairUrl,
   bridgeOnline = false,
   onCopyBridgeCode,
+  onCopyBridgeUrl,
   lastScreenAction,
   onExecuteTool,
   onSaveTranscript,
@@ -171,6 +175,28 @@ export function VoiceAgentPanel({
   const [downloadingApk, setDownloadingApk] = useState(false);
   const [downloadingCompanion, setDownloadingCompanion] = useState(false);
   const [companionDownloadError, setCompanionDownloadError] = useState<string | null>(null);
+  const [copiedPairField, setCopiedPairField] = useState<"url" | "code" | null>(null);
+  const pairUrl =
+    (bridgePairUrl && bridgePairUrl.trim()) ||
+    (typeof window !== "undefined" ? window.location.origin : "");
+  const isPreviewPairHost = /^https?:\/\/ais-(dev|pre)-/i.test(pairUrl);
+
+  const handleCopyPairField = (field: "url" | "code") => {
+    const value = field === "url" ? pairUrl : bridgePairCode || "";
+    if (!value) return;
+    if (field === "url" && onCopyBridgeUrl) {
+      onCopyBridgeUrl();
+    } else if (field === "code" && onCopyBridgeCode) {
+      onCopyBridgeCode();
+    } else {
+      void navigator.clipboard?.writeText(value).catch(() => undefined);
+    }
+    setCopiedPairField(field);
+    window.setTimeout(() => {
+      setCopiedPairField((curr) => (curr === field ? null : curr));
+    }, 1800);
+  };
+
   const [liveMode, setLiveMode] = useState<LiveMode>("assistant");
   const [targetLang, setTargetLang] = useState("hi");
   const [thinkingLevel, setThinkingLevel] = useState<LiveThinkingOption>("minimal");
@@ -1359,80 +1385,132 @@ export function VoiceAgentPanel({
           </p>
 
           {liveMode === "assistant" && bridgePairCode && (
-            <div className="mt-2 flex flex-wrap items-center justify-center gap-2 rounded-xl border border-[#DDE2E8] bg-white px-3 py-1.5 text-[11px] dark:border-[#1E2940] dark:bg-[#0B101B]">
-              <span className="inline-flex items-center gap-1.5 font-medium text-[#141923] dark:text-[#EDF2FA]">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    bridgeOnline ? "bg-emerald-500" : "bg-amber-400"
-                  }`}
-                />
-                <Smartphone className="h-3.5 w-3.5 text-[#0F5C6E] dark:text-[#22D3EE]" />
-                <span>
-                  {bridgeOnline ? "Android Live Control Ready" : "Web Control Active · Pair Android"}
+            <div className="mt-2 w-full max-w-xl rounded-xl border border-[#DDE2E8] bg-white px-3 py-2.5 text-[11px] dark:border-[#1E2940] dark:bg-[#0B101B]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[#141923] dark:text-[#EDF2FA]">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      bridgeOnline ? "bg-emerald-500" : "bg-amber-400"
+                    }`}
+                  />
+                  <Smartphone className="h-3.5 w-3.5 text-[#0F5C6E] dark:text-[#22D3EE]" />
+                  <span>
+                    {bridgeOnline ? "Android Live Control Ready" : "Web Control Active · Pair Android"}
+                  </span>
                 </span>
-              </span>
-              <span className="font-mono font-semibold text-[#0F5C6E] dark:text-[#22D3EE]">
-                {bridgePairCode}
-              </span>
-              {onCopyBridgeCode && (
-                <button
-                  type="button"
-                  onClick={onCopyBridgeCode}
-                  className="inline-flex items-center gap-1 rounded-md border border-[#DDE2E8] px-1.5 py-0.5 text-[10px] font-medium text-[#525C6E] hover:text-[#141923] dark:border-[#1E2940] dark:text-[#94A3B8] dark:hover:text-[#EDF2FA]"
-                >
-                  <Copy className="h-2.5 w-2.5" />
-                  <span>Copy</span>
-                </button>
-              )}
-              {apkStatus?.available &&
-              apkStatus.verified &&
-              apkStatus.packageId === apkStatus.expectedPackageId ? (
-                <button
-                  type="button"
-                  onClick={handleDownloadCompanionApk}
-                  disabled={downloadingApk}
-                  title={`Verified APK · ${apkStatus.packageId} · ${(
-                    apkStatus.sizeBytes /
-                    (1024 * 1024)
-                  ).toFixed(1)} MB`}
-                  className="inline-flex items-center gap-1 rounded-md bg-emerald-600/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-600/25 disabled:opacity-60 dark:bg-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/30"
-                >
-                  {downloadingApk ? (
-                    <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                <div className="flex items-center gap-1.5">
+                  {apkStatus?.available &&
+                  apkStatus.verified &&
+                  apkStatus.packageId === apkStatus.expectedPackageId ? (
+                    <button
+                      type="button"
+                      onClick={handleDownloadCompanionApk}
+                      disabled={downloadingApk}
+                      title={`Verified APK · ${apkStatus.packageId} · ${(
+                        apkStatus.sizeBytes /
+                        (1024 * 1024)
+                      ).toFixed(1)} MB`}
+                      className="inline-flex items-center gap-1 rounded-md bg-emerald-600/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-600/25 disabled:opacity-60 dark:bg-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/30"
+                    >
+                      {downloadingApk ? (
+                        <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                      ) : (
+                        <Download className="h-2.5 w-2.5" />
+                      )}
+                      <span>{downloadingApk ? "Downloading..." : "Download APK"}</span>
+                    </button>
                   ) : (
-                    <Download className="h-2.5 w-2.5" />
+                    <button
+                      type="button"
+                      onClick={handleDownloadCompanionApk}
+                      disabled={checkingApk || downloadingApk}
+                      className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-500/25 disabled:opacity-60 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/30"
+                    >
+                      {checkingApk ? (
+                        <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                      ) : (
+                        <Download className="h-2.5 w-2.5" />
+                      )}
+                      <span>{checkingApk ? "Verifying APK..." : "APK Status"}</span>
+                    </button>
                   )}
-                  <span>{downloadingApk ? "Downloading..." : "Download APK"}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleDownloadCompanionApk}
-                  disabled={checkingApk || downloadingApk}
-                  className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-500/25 disabled:opacity-60 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/30"
-                >
-                  {checkingApk ? (
-                    <RefreshCw className="h-2.5 w-2.5 animate-spin" />
-                  ) : (
-                    <Download className="h-2.5 w-2.5" />
-                  )}
-                  <span>{checkingApk ? "Verifying APK..." : "APK Status"}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={handleDownloadCompanionZip}
-                disabled={downloadingCompanion}
-                title="Download Android source project ZIP for GitHub Actions build"
-                className="inline-flex items-center gap-1 rounded-md border border-[#DDE2E8] px-1.5 py-0.5 text-[10px] font-medium text-[#525C6E] hover:text-[#141923] disabled:opacity-60 dark:border-[#1E2940] dark:text-[#94A3B8] dark:hover:text-[#EDF2FA]"
-              >
-                {downloadingCompanion ? (
-                  <RefreshCw className="h-2.5 w-2.5 animate-spin" />
-                ) : (
-                  <Download className="h-2.5 w-2.5" />
+                  <button
+                    type="button"
+                    onClick={handleDownloadCompanionZip}
+                    disabled={downloadingCompanion}
+                    title="Download Android source project ZIP for GitHub Actions build"
+                    className="inline-flex items-center gap-1 rounded-md border border-[#DDE2E8] px-1.5 py-0.5 text-[10px] font-medium text-[#525C6E] hover:text-[#141923] disabled:opacity-60 dark:border-[#1E2940] dark:text-[#94A3B8] dark:hover:text-[#EDF2FA]"
+                  >
+                    {downloadingCompanion ? (
+                      <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <Download className="h-2.5 w-2.5" />
+                    )}
+                    <span>{downloadingCompanion ? "Checking..." : "Source (.zip)"}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-2 grid gap-1.5 sm:grid-cols-[minmax(0,1fr)_auto]">
+                {pairUrl && (
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-[#E5E9F0] bg-[#F6F7F9] px-2.5 py-1.5 dark:border-[#1E2940] dark:bg-[#060912]">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-[#525C6E] dark:text-[#94A3B8]">
+                        URL
+                      </span>
+                      <span
+                        title={pairUrl}
+                        className="truncate font-mono text-[11px] font-semibold text-[#0F5C6E] dark:text-[#22D3EE]"
+                      >
+                        {pairUrl}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyPairField("url")}
+                      aria-label="Copy pairing URL"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#DDE2E8] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#525C6E] hover:text-[#141923] dark:border-[#1E2940] dark:bg-[#0B101B] dark:text-[#94A3B8] dark:hover:text-[#EDF2FA]"
+                    >
+                      {copiedPairField === "url" ? (
+                        <Check className="h-2.5 w-2.5 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-2.5 w-2.5" />
+                      )}
+                      <span>{copiedPairField === "url" ? "Copied" : "Copy"}</span>
+                    </button>
+                  </div>
                 )}
-                <span>{downloadingCompanion ? "Checking..." : "Source (.zip)"}</span>
-              </button>
+
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-[#E5E9F0] bg-[#F6F7F9] px-2.5 py-1.5 dark:border-[#1E2940] dark:bg-[#060912]">
+                  <div className="flex items-center gap-1.5">
+                    <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-[#525C6E] dark:text-[#94A3B8]">
+                      Code
+                    </span>
+                    <span className="font-mono text-[11px] font-semibold text-[#0F5C6E] dark:text-[#22D3EE]">
+                      {bridgePairCode}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyPairField("code")}
+                    aria-label="Copy pairing code"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#DDE2E8] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#525C6E] hover:text-[#141923] dark:border-[#1E2940] dark:bg-[#0B101B] dark:text-[#94A3B8] dark:hover:text-[#EDF2FA]"
+                  >
+                    {copiedPairField === "code" ? (
+                      <Check className="h-2.5 w-2.5 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-2.5 w-2.5" />
+                    )}
+                    <span>{copiedPairField === "code" ? "Copied" : "Copy"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {isPreviewPairHost && (
+                <p className="mt-1.5 text-[10px] leading-snug text-amber-700 dark:text-amber-300/90">
+                  Preview URLs redirect Android clients to login. Use Direct Phone Mode (127.0.0.1:8765) in Chrome on the same device, or a published public URL for remote pairing.
+                </p>
+              )}
             </div>
           )}
 

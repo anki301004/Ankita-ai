@@ -5,8 +5,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 enum class AutomationStatus {
@@ -45,7 +46,8 @@ data class AutomationRecord(
 object AutomationHistoryManager {
     private const val MAX_RECORDS = 80
     private val lock = Any()
-    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.ROOT)
+    // Immutable and thread-safe on Android API 26+ (project minSdk = 26) and JVM 17.
+    private val timeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT)
 
     private val _records = MutableStateFlow<List<AutomationRecord>>(emptyList())
     val records: StateFlow<List<AutomationRecord>> = _records.asStateFlow()
@@ -57,10 +59,11 @@ object AutomationHistoryManager {
         status: AutomationStatus
     ): AutomationRecord {
         val now = System.currentTimeMillis()
+        val timeLabel = timeFormatter.format(Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()))
         val entry = AutomationRecord(
             id = "act_${now}_${(100..999).random()}",
             timestampMs = now,
-            timeLabel = timeFmt.format(Date(now)),
+            timeLabel = timeLabel,
             action = action.take(48),
             source = source.take(32),
             summary = summary.take(180),

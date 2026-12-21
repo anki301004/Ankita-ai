@@ -29,20 +29,14 @@ data class AnkitaAiReply(
  */
 class AnkitaVoiceAiClient(context: Context) {
 
-    private val prefs = context.applicationContext.getSharedPreferences(
-        "ankita_companion_prefs",
-        Context.MODE_PRIVATE
-    )
+    private val appContext = context.applicationContext
     private val activeConnection = AtomicReference<HttpURLConnection?>(null)
 
     fun resolveConfiguredBaseUrl(): String? {
-        val raw = (prefs.getString("bridge_url", "") ?: "").trim().trimEnd('/')
-        if (!raw.startsWith("https://") && !raw.startsWith("http://")) return null
-        val apiIdx = raw.indexOf("/api/")
-        val cleaned = if (apiIdx > 8) raw.substring(0, apiIdx) else raw
-        val finalUrl = cleaned.substringBefore("?").trimEnd('/')
-        if (finalUrl == "https://" || finalUrl == "http://" || finalUrl.length < 10) return null
-        return finalUrl
+        val cleaned = PairingCredentialUtils.normalizeBridgeUrl(
+            SecureDeviceStore.getBridgeUrl(appContext)
+        )
+        return if (PairingCredentialUtils.isValidBridgeUrl(cleaned)) cleaned else null
     }
 
     fun cancelActiveRequest() {

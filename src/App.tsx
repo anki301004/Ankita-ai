@@ -4845,11 +4845,18 @@ export default function App() {
               : null
           }
           bridgePairCode={bridgePairCode}
+          bridgePairUrl={typeof window !== "undefined" ? window.location.origin : ""}
           bridgeOnline={bridgeOnline}
           lastScreenAction={lastScreenAction}
           onCopyBridgeCode={() => {
             void navigator.clipboard?.writeText(bridgePairCode);
             showToast(`Copied pair code: ${bridgePairCode}`);
+          }}
+          onCopyBridgeUrl={() => {
+            const url = typeof window !== "undefined" ? window.location.origin : "";
+            if (!url) return;
+            void navigator.clipboard?.writeText(url);
+            showToast(`Copied pairing URL: ${url}`);
           }}
           onVoiceNameChange={(voice) =>
             setPrefs((p) => ({ ...p, voiceName: voice }))

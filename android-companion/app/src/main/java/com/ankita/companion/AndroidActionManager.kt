@@ -16,6 +16,11 @@ import android.net.Uri
 object AndroidActionManager {
 
     fun openMapsNavigation(context: Context, destination: String, source: String = "voice"): Pair<Boolean, String> {
+        val gate = AutomationControlState.checkExecutionAllowed("navigate_maps")
+        if (!gate.ok) {
+            AutomationHistoryManager.record("navigate_maps", source, gate.message, AutomationStatus.BLOCKED_SECURITY)
+            return Pair(false, gate.message)
+        }
         val clean = destination.trim()
         if (clean.isEmpty()) return Pair(false, "No destination provided.")
         val encoded = Uri.encode(clean)
@@ -42,6 +47,11 @@ object AndroidActionManager {
     }
 
     fun openShareSheet(context: Context, text: String, title: String = "Share with", source: String = "voice"): Pair<Boolean, String> {
+        val gate = AutomationControlState.checkExecutionAllowed("share_text")
+        if (!gate.ok) {
+            AutomationHistoryManager.record("share_text", source, gate.message, AutomationStatus.BLOCKED_SECURITY)
+            return Pair(false, gate.message)
+        }
         val clean = text.trim()
         if (clean.isEmpty()) return Pair(false, "Nothing to share.")
         return try {
@@ -68,6 +78,11 @@ object AndroidActionManager {
      * AND requires explicit user confirmation in [ActionConfirmationManager].
      */
     fun requestCallConfirmation(context: Context, phoneNumber: String, label: String = "", source: String = "voice"): Pair<Boolean, String> {
+        val gate = AutomationControlState.checkExecutionAllowed("prepare_call")
+        if (!gate.ok) {
+            AutomationHistoryManager.record("prepare_call", source, gate.message, AutomationStatus.BLOCKED_SECURITY)
+            return Pair(false, gate.message)
+        }
         val cleanDigits = phoneNumber.replace(Regex("[^0-9+]"), "")
         if (cleanDigits.length < 3) return Pair(false, "Invalid phone number.")
         val display = if (label.isNotBlank()) "$label ($cleanDigits)" else cleanDigits
@@ -100,6 +115,11 @@ object AndroidActionManager {
         body: String,
         source: String = "voice"
     ): Pair<Boolean, String> {
+        val gate = AutomationControlState.checkExecutionAllowed("prepare_message")
+        if (!gate.ok) {
+            AutomationHistoryManager.record("prepare_message", source, gate.message, AutomationStatus.BLOCKED_SECURITY)
+            return Pair(false, gate.message)
+        }
         val cleanDigits = phoneNumber.replace(Regex("[^0-9+]"), "")
         if (cleanDigits.length < 3) return Pair(false, "Invalid recipient number.")
         ActionConfirmationManager.enqueue(
@@ -123,6 +143,11 @@ object AndroidActionManager {
     }
 
     fun requestLockScreenConfirmation(source: String = "voice"): Pair<Boolean, String> {
+        val gate = AutomationControlState.checkExecutionAllowed("lock_screen")
+        if (!gate.ok) {
+            AutomationHistoryManager.record("lock_screen", source, gate.message, AutomationStatus.BLOCKED_SECURITY)
+            return Pair(false, gate.message)
+        }
         val svc = GestureAccessibilityService.instance
             ?: return Pair(false, "Enable Accessibility first.")
         ActionConfirmationManager.enqueue(
@@ -141,6 +166,11 @@ object AndroidActionManager {
         rawCommand: String,
         source: String = "voice"
     ): Pair<Boolean, String> {
+        val gate = AutomationControlState.checkExecutionAllowed("device_command")
+        if (!gate.ok) {
+            AutomationHistoryManager.record("device_command", source, gate.message, AutomationStatus.BLOCKED_SECURITY)
+            return Pair(false, gate.message)
+        }
         val lower = rawCommand.trim().lowercase()
         val svc = GestureAccessibilityService.instance
 

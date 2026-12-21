@@ -3449,6 +3449,7 @@ interface BridgeChannel {
   lastAck?: {
     id: string;
     status: string;
+    errorCode?: string;
     message: string;
     at: number;
   };
@@ -3477,6 +3478,7 @@ function getOrCreateBridgeChannel(code: string): BridgeChannel {
 
 app.post("/api/bridge/enqueue", (req, res) => {
   const body = req.body as {
+    id?: string;
     pairCode?: string;
     action?: string;
     x?: number;
@@ -3522,8 +3524,18 @@ app.post("/api/bridge/enqueue", (req, res) => {
     return;
   }
   const ch = getOrCreateBridgeChannel(code);
+  const requestedId =
+    typeof body.id === "string" && /^[a-zA-Z0-9_-]{4,64}$/.test(body.id.trim())
+      ? body.id.trim()
+      : `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const duplicate = ch.queue.some((item) => item.id === requestedId);
+  if (duplicate) {
+    const online = Date.now() - ch.lastSeenAt < BRIDGE_ONLINE_WINDOW_MS;
+    res.json({ ok: true, id: requestedId, duplicate: true, online, queued: ch.queue.length });
+    return;
+  }
   const cmd: BridgeCommand = {
-    id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: requestedId,
     action,
     x: typeof body.x === "number" && Number.isFinite(body.x) ? Math.min(1, Math.max(0, body.x)) : undefined,
     y: typeof body.y === "number" && Number.isFinite(body.y) ? Math.min(1, Math.max(0, body.y)) : undefined,
@@ -3560,6 +3572,7 @@ app.post("/api/bridge/ack", (req, res) => {
     pairCode?: string;
     id?: string;
     status?: string;
+    errorCode?: string;
     message?: string;
   };
   const code = normalizePairCode(body.pairCode);
@@ -3572,6 +3585,7 @@ app.post("/api/bridge/ack", (req, res) => {
   ch.lastAck = {
     id: String(body.id || ""),
     status: String(body.status || "ok").slice(0, 32),
+    errorCode: typeof body.errorCode === "string" ? body.errorCode.slice(0, 40) : undefined,
     message: String(body.message || "").slice(0, 220),
     at: Date.now(),
   };

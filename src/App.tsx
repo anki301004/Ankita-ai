@@ -3141,7 +3141,7 @@ export default function App() {
     );
   };
 
-  const handleExecuteLiveTool = (call: LiveToolCall): LiveToolExecutionResult => {
+  const handleExecuteLiveTool = async (call: LiveToolCall): Promise<LiveToolExecutionResult> => {
     const name = call.name || "";
     const args = call.args || {};
 
@@ -3526,7 +3526,7 @@ export default function App() {
 
       // 2. Paired Android Companion (direct on-device 127.0.0.1:8765 or remote cloud bridge)
       if (bridgeOnline) {
-        void dispatchBridgeCommand(bridgePairCode, {
+        const result = await dispatchBridgeCommand(bridgePairCode, {
           action,
           x,
           y,
@@ -3535,14 +3535,29 @@ export default function App() {
           text,
           durationMs,
         });
+        if (!result.ok) {
+          return {
+            summary: `[${result.errorCode}] ${result.message}`,
+            response: {
+              status: "error",
+              errorCode: result.errorCode,
+              action,
+              text,
+              message: result.message,
+              diagnostics: result.diagnostics,
+              pairCode: bridgePairCode,
+            },
+          };
+        }
         return {
-          summary: `Sent ${action}${text ? ` "${text}"` : ""}${x !== undefined && y !== undefined ? ` at (${Math.round(x * 100)}%, ${Math.round(y * 100)}%)` : ""} to paired Android phone${reason ? ` — ${reason}` : ""}`,
+          summary: `${result.message}${reason ? ` — ${reason}` : ""}`,
           response: {
-            status: "android_dispatched",
+            status: result.mode === "local" ? "android_executed" : "android_dispatched",
             action,
             x,
             y,
             text,
+            message: result.message,
             pairCode: bridgePairCode,
           },
         };
@@ -4849,8 +4864,8 @@ export default function App() {
             setActiveTab("chat");
             void handleSend(text);
           }}
-          onExecuteTool={(call) => {
-            const result = handleExecuteLiveTool(call);
+          onExecuteTool={async (call) => {
+            const result = await handleExecuteLiveTool(call);
             if (call.name !== "run_automation") {
               const statusRaw = String(result.response?.status || "ok");
               const status: ActionLogEntry["status"] =

@@ -128,10 +128,12 @@ private fun GestureCompanionScreen() {
     val wakeStatus by WakeWordService.status.collectAsState()
     val wakeLastHeard by WakeWordService.lastHeard.collectAsState()
     val wakeLastReply by WakeWordService.lastReply.collectAsState()
+    val liveVoice by LiveVoiceStateStore.snapshot.collectAsState()
     val pendingConfirmations by ActionConfirmationManager.pending.collectAsState()
     val automationHistory by AutomationHistoryManager.records.collectAsState()
     var permSnapshot by remember { mutableStateOf(PermissionManager.snapshot(context)) }
     var pendingPttAction by remember { mutableStateOf(false) }
+    var pendingLiveOverlayAction by remember { mutableStateOf(false) }
 
     val wakePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -140,7 +142,10 @@ private fun GestureCompanionScreen() {
         val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
             PermissionManager.hasRecordAudio(context)
         if (micGranted) {
-            if (pendingPttAction) {
+            if (pendingLiveOverlayAction) {
+                pendingLiveOverlayAction = false
+                WakeWordService.startLiveSession(context, "en-IN")
+            } else if (pendingPttAction) {
                 pendingPttAction = false
                 WakeWordService.listenSingleCommand(context, "en-IN")
             } else {
@@ -148,6 +153,7 @@ private fun GestureCompanionScreen() {
             }
         } else {
             pendingPttAction = false
+            pendingLiveOverlayAction = false
         }
     }
     val activePackage by GestureAccessibilityService.activePackageName.collectAsState()
@@ -175,13 +181,20 @@ private fun GestureCompanionScreen() {
     }
     val bridgeClient = remember(scope) { CompanionBridgeClient(scope) }
     val bridgeRunning by bridgeClient.isRunning.collectAsState()
+    val bridgeConnState by bridgeClient.connectionState.collectAsState()
     val bridgeStatus by bridgeClient.statusText.collectAsState()
     var bridgeUrl by remember { mutableStateOf(prefs.getString("bridge_url", "https://") ?: "https://") }
     var bridgePairCode by remember { mutableStateOf(prefs.getString("bridge_pair_code", "") ?: "") }
     var quickActionText by remember { mutableStateOf("") }
+    val activity = context as? ComponentActivity
 
-    DisposableEffect(bridgeClient) {
-        onDispose { bridgeClient.stop() }
+    DisposableEffect(bridgeClient, activity) {
+        onDispose {
+            // Preserve the bridge across screen rotation / split-screen resizing on tablets.
+            if (activity?.isChangingConfigurations != true) {
+                bridgeClient.stop()
+            }
+        }
     }
 
     // Refresh service & permission state every time user returns from Android Settings
@@ -191,6 +204,7 @@ private fun GestureCompanionScreen() {
                 isSettingEnabled = AccessibilityStatusHelper.isServiceEnabled(context)
                 permSnapshot = PermissionManager.snapshot(context)
                 ActionConfirmationManager.pruneExpired()
+                bridgeClient.ensureConnectedIfConfigured()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -412,7 +426,10 @@ private fun GestureCompanionScreen() {
                         Text("Talk Now", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(
-                        onClick = { WakeWordService.stop(context) },
+                        onClick = {
+                            WakeWordService.stop(context)
+                            bridgeClient.stop()
+                        },
                         border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f)),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.weight(1f)
@@ -440,6 +457,125 @@ private fun GestureCompanionScreen() {
                     fontSize = 11.sp,
                     color = TextSecondary
                 )
+            }
+
+            // Gemini Live-Style Background Voice Overlay Card
+            SectionCard(title = "Gemini Live Background Voice Overlay") {
+                val stateColor = when (liveVoice.state) {
+                    LiveVoiceState.LISTENING -> CyanAccent
+                    LiveVoiceState.SPEAKING -> PurpleAccent
+                    LiveVoiceState.THINKING, LiveVoiceState.CONNECTING, LiveVoiceState.RECONNECTING -> WarnAmber
+                    LiveVoiceState.ERROR -> Color(0xFFF87171)
+                    LiveVoiceState.MUTED, LiveVoiceState.PAUSED -> TextSecondary
+                    else -> TextSecondary
+                }
+                Text(
+                    text = "● ${liveVoice.state.name} · ${liveVoice.statusDetail}" +
+                        if (liveVoice.activeProvider.isNotBlank()) " (${liveVoice.activeProvider})" else "",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = stateColor
+                )
+                if (liveVoice.lastUserText.isNotBlank() || liveVoice.lastAssistantText.isNotBlank()) {
+                    Text(
+                        text = buildString {
+                            if (liveVoice.lastUserText.isNotBlank()) append("You: ${liveVoice.lastUserText}")
+                            if (liveVoice.lastAssistantText.isNotBlank()) {
+                                if (isNotEmpty()) append("\n")
+                                append("ANKITA: ${liveVoice.lastAssistantText}")
+                            }
+                        },
+                        fontSize = 11.sp,
+                        color = TextSecondary
+                    )
+                }
+                Text(
+                    text = if (permSnapshot.overlayGranted) {
+                        "Floating orb ready over Chrome, WhatsApp, YouTube, and Home screen. Turn count: ${liveVoice.historyCount}."
+                    } else {
+                        "Grant Display Over Other Apps permission to show the draggable ANKITA floating orb (voice still works via persistent notification without it)."
+                    },
+                    fontSize = 11.sp,
+                    color = if (permSnapshot.overlayGranted) SuccessGreen else WarnAmber
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (liveVoice.sessionActive) {
+                                WakeWordService.stop(context)
+                            } else if (PermissionManager.hasRecordAudio(context)) {
+                                WakeWordService.startLiveSession(context, "en-IN")
+                            } else {
+                                pendingLiveOverlayAction = true
+                                wakePermissionLauncher.launch(
+                                    buildList {
+                                        add(Manifest.permission.RECORD_AUDIO)
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            add(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                    }.toTypedArray()
+                                )
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (liveVoice.sessionActive) Color(0xFFEF4444) else PurpleAccent,
+                            contentColor = TextPrimary
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1.3f)
+                    ) {
+                        Text(
+                            text = if (liveVoice.sessionActive) "End Live Overlay" else "Start Live Overlay",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { PermissionManager.openOverlaySettings(context) },
+                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = if (permSnapshot.overlayGranted) "Overlay OK" else "Allow Overlay",
+                            color = CyanAccent,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+                if (liveVoice.sessionActive) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { WakeWordService.toggleMute(context) },
+                            border = BorderStroke(1.dp, BorderHairline),
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (liveVoice.muted) "Unmute" else "Mute", color = TextPrimary, fontSize = 11.sp) }
+                        OutlinedButton(
+                            onClick = { WakeWordService.togglePause(context) },
+                            border = BorderStroke(1.dp, BorderHairline),
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (liveVoice.paused) "Resume" else "Pause", color = TextPrimary, fontSize = 11.sp) }
+                        OutlinedButton(
+                            onClick = { WakeWordService.cancelSpeech(context) },
+                            border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.6f)),
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Stop", color = WarnAmber, fontSize = 11.sp) }
+                        OutlinedButton(
+                            onClick = {
+                                if (liveVoice.overlayVisible) WakeWordService.hideOverlay(context)
+                                else WakeWordService.showOverlay(context)
+                            },
+                            border = BorderStroke(1.dp, BorderHairline),
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (liveVoice.overlayVisible) "Hide" else "Bubble", color = CyanAccent, fontSize = 11.sp) }
+                    }
+                }
             }
 
             // Pending Action Confirmations (only shown when irreversible actions await approval)
@@ -483,6 +619,7 @@ private fun GestureCompanionScreen() {
                         "• Notifications: ${if (permSnapshot.postNotificationsGranted) "Granted" else "Not granted"}\n" +
                         "• Accessibility: ${if (permSnapshot.accessibilityBound) "Connected" else if (permSnapshot.accessibilityEnabled) "Enabled (toggle OFF/ON)" else "Off"}\n" +
                         "• Battery Unrestricted: ${if (permSnapshot.ignoringBatteryOptimizations) "Yes" else "Optimized (may pause background)"}\n" +
+                        "• Floating Overlay: ${if (permSnapshot.overlayGranted) "Granted" else "Off (grant for floating orb)"}\n" +
                         "• Notification Reader: ${if (permSnapshot.notificationListenerGranted) "Granted" else "Off (optional)"}",
                     fontSize = 11.sp,
                     lineHeight = 18.sp,
@@ -492,8 +629,13 @@ private fun GestureCompanionScreen() {
                 Text(text = permSnapshot.foregroundServiceNotice, fontSize = 11.sp, color = WarnAmber)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    OutlinedButton(
+                        onClick = { PermissionManager.openOverlaySettings(context) },
+                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.5f)),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Overlay", color = CyanAccent, fontSize = 11.sp) }
                     OutlinedButton(
                         onClick = { PermissionManager.openBatteryOptimizationSettings(context) },
                         border = BorderStroke(1.dp, BorderHairline),
@@ -504,11 +646,6 @@ private fun GestureCompanionScreen() {
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("App Info", color = TextPrimary, fontSize = 11.sp) }
-                    OutlinedButton(
-                        onClick = { PermissionManager.openNotificationListenerSettings(context) },
-                        border = BorderStroke(1.dp, BorderHairline),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Notif. Access", color = TextPrimary, fontSize = 11.sp) }
                 }
             }
 
@@ -539,10 +676,20 @@ private fun GestureCompanionScreen() {
                         )
                     }
                 }
+                val bridgeBadgeText = when (bridgeConnState) {
+                    BridgeConnectionState.CONNECTED -> "Connected"
+                    BridgeConnectionState.RECONNECTING -> "Reconnecting"
+                    BridgeConnectionState.DISCONNECTED -> "Disconnected"
+                }
+                val bridgeBadgeColor = when (bridgeConnState) {
+                    BridgeConnectionState.CONNECTED -> SuccessGreen
+                    BridgeConnectionState.RECONNECTING -> WarnAmber
+                    BridgeConnectionState.DISCONNECTED -> TextSecondary
+                }
                 Text(
-                    text = "Remote Bridge: $bridgeStatus",
+                    text = "Remote Bridge [$bridgeBadgeText]: $bridgeStatus",
                     fontSize = 12.sp,
-                    color = if (bridgeStatus.startsWith("Live Connected")) SuccessGreen else TextSecondary
+                    color = bridgeBadgeColor
                 )
                 OutlinedTextField(
                     value = bridgeUrl,

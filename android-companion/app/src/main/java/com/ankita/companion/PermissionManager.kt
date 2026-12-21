@@ -23,6 +23,7 @@ data class PermissionSnapshot(
     val accessibilityBound: Boolean,
     val ignoringBatteryOptimizations: Boolean,
     val notificationListenerGranted: Boolean,
+    val overlayGranted: Boolean,
     val canStartMicForegroundService: Boolean,
     val foregroundServiceNotice: String
 ) {
@@ -34,6 +35,7 @@ data class PermissionSnapshot(
         put("accessibilityBound", accessibilityBound)
         put("ignoringBatteryOptimizations", ignoringBatteryOptimizations)
         put("notificationListenerGranted", notificationListenerGranted)
+        put("overlayGranted", overlayGranted)
         put("canStartMicForegroundService", canStartMicForegroundService)
         put("foregroundServiceNotice", foregroundServiceNotice)
     }
@@ -76,6 +78,9 @@ object PermissionManager {
         }
     }
 
+    fun canDrawOverlays(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Settings.canDrawOverlays(context) else true
+
     fun snapshot(context: Context): PermissionSnapshot {
         val mic = hasRecordAudio(context)
         val notif = hasPostNotifications(context)
@@ -83,10 +88,12 @@ object PermissionManager {
         val a11yBound = GestureAccessibilityService.isConnected.value
         val batteryFree = isIgnoringBatteryOptimizations(context)
         val notifListener = isNotificationListenerGranted(context)
+        val overlay = canDrawOverlays(context)
 
         val notice = when {
-            !mic -> "Microphone permission required before starting Wake Word Service."
-            !batteryFree -> "Battery optimization is active. On Redmi Pad / HyperOS, set Battery saver to 'No restrictions' for reliable standby."
+            !mic -> "Microphone permission required before starting background voice session."
+            !overlay -> "Grant Overlay permission to display the floating ANKITA voice bubble over other apps."
+            !batteryFree -> "Battery optimization is active. On Redmi Pad / HyperOS, set Battery saver to 'No restrictions' for reliable background voice."
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
                 "Android 14+ microphone foreground service must be started from foreground app visibility."
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
@@ -102,6 +109,7 @@ object PermissionManager {
             accessibilityBound = a11yBound,
             ignoringBatteryOptimizations = batteryFree,
             notificationListenerGranted = notifListener,
+            overlayGranted = overlay,
             canStartMicForegroundService = mic,
             foregroundServiceNotice = notice
         )
@@ -121,6 +129,27 @@ object PermissionManager {
     fun openBatteryOptimizationSettings(context: Context) {
         val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            openAppDetailsSettings(context)
+        }
+    }
+
+    fun openOverlaySettings(context: Context) {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
         try {
             context.startActivity(intent)

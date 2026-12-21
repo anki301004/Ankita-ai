@@ -19,7 +19,8 @@ class SpeechRecognitionManager(
     private val onReady: () -> Unit,
     private val onPartial: (String) -> Unit,
     private val onResult: (String) -> Unit,
-    private val onError: (String, Boolean) -> Unit
+    private val onError: (String, Boolean) -> Unit,
+    private val onRmsLevel: (Float) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -45,9 +46,14 @@ class SpeechRecognitionManager(
                 rec.setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) = onReady()
                     override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onRmsChanged(rmsdB: Float) {
+                        val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                        onRmsLevel(normalized)
+                    }
                     override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {}
+                    override fun onEndOfSpeech() {
+                        onRmsLevel(0f)
+                    }
                     override fun onEvent(eventType: Int, params: Bundle?) {}
 
                     override fun onPartialResults(partialResults: Bundle?) {

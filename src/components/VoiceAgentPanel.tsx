@@ -88,7 +88,7 @@ interface VoiceAgentPanelProps {
     text?: string;
     at: number;
   } | null;
-  onExecuteTool: (call: LiveToolCall) => LiveToolExecutionResult;
+  onExecuteTool: (call: LiveToolCall) => LiveToolExecutionResult | Promise<LiveToolExecutionResult>;
   onSaveTranscript: (items: LiveTranscriptItem[]) => void;
   onSendDictationToChat?: (text: string) => void;
   onVoiceNameChange?: (voice: string) => void;
@@ -808,20 +808,24 @@ export function VoiceAgentPanel({
           turnSealRef.current = true;
           setStatus("listening");
         } else if (msg.type === "tool_call" && Array.isArray(msg.calls)) {
-          const responses = msg.calls.map((call) => {
-            const result = onExecuteToolRef.current(call);
-            appendTranscript("action", result.summary, result.actionLinks);
-            return {
-              id: call.id,
-              name: call.name,
-              response: result.response,
-            };
-          });
-          if (wsRef.current?.readyState === WebSocket.OPEN) {
-            wsRef.current.send(
-              JSON.stringify({ type: "tool_response", responses })
+          void (async () => {
+            const responses = await Promise.all(
+              msg.calls!.map(async (call) => {
+                const result = await onExecuteToolRef.current(call);
+                appendTranscript("action", result.summary, result.actionLinks);
+                return {
+                  id: call.id,
+                  name: call.name,
+                  response: result.response,
+                };
+              })
             );
-          }
+            if (wsRef.current?.readyState === WebSocket.OPEN) {
+              wsRef.current.send(
+                JSON.stringify({ type: "tool_response", responses })
+              );
+            }
+          })();
         } else if (msg.type === "server_action" && msg.text) {
           appendTranscript("action", msg.text, msg.actionLinks);
         } else if (msg.type === "error") {

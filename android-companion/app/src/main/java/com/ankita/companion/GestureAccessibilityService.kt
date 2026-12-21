@@ -99,7 +99,11 @@ class GestureAccessibilityService : AccessibilityService() {
 
     private fun clearServiceReference() {
         LocalBridgeServer.stop()
+        missingElementCooldown.clear()
         serviceRef = null
+        if (_isConnected.value) {
+            emitLog("⚠ [BRIDGE_DISCONNECTED] Accessibility service unbound")
+        }
         _isConnected.value = false
     }
 
@@ -275,48 +279,143 @@ class GestureAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Clicks a visible on-screen button or item matching [label] (case-insensitive substring fallback).
+     * Clicks a visible on-screen button or item matching [label] (checks both text & contentDescription).
      * Hard-blocked on password, OTP, payment/banking, and system permission screens via [AccessibilityActionGuard].
      */
-    fun clickNodeByText(label: String): Pair<Boolean, String> {
+    fun clickNodeByText(label: String): Pair<Boolean, String> =
+        clickNodeByTextDetailed(label).let { it.ok to it.message }
+
+    fun clickNodeByTextDetailed(label: String): ActionResult {
         val target = label.trim()
-        if (target.isEmpty()) return Pair(false, "Empty button label")
-        val pkg = _activePackageName.value
-        val (labelAllowed, labelReason) = AccessibilityActionGuard.canClickLabel(pkg, target, null)
+        if (target.isEmpty()) {
+            val res = ActionResult(false, AutomationErrorCode.INVALID_INPUT, "Empty button label")
+            emitLog(res.formatLogLine())
+            return res
+        }
+
+        val initialPkg = currentActivePackage()
+        val (labelAllowed, labelReason) = AccessibilityActionGuard.canClickLabel(initialPkg, target, null)
         if (!labelAllowed) {
-            emitLog("⚠ $labelReason")
+            val res = ActionResult(
+                ok = false,
+                errorCode = AutomationErrorCode.SECURITY_BLOCKED,
+                message = labelReason,
+                diagnostics = "pkg=${initialPkg ?: "unknown"}"
+            )
+            emitLog(res.formatLogLine())
             AutomationHistoryManager.record("click_text", "accessibility", labelReason, AutomationStatus.BLOCKED_SECURITY)
-            return Pair(false, labelReason)
+            return res
         }
-        val root = rootInActiveWindow ?: return Pair(false, "No active window root available")
-        val matches = root.findAccessibilityNodeInfosByText(target)
-        for (node in matches) {
-            val (nodeAllowed, nodeReason) = AccessibilityActionGuard.canClickLabel(pkg, target, node)
-            if (!nodeAllowed) {
-                emitLog("⚠ $nodeReason")
-                AutomationHistoryManager.record("click_text", "accessibility", nodeReason, AutomationStatus.BLOCKED_SECURITY)
-                return Pair(false, nodeReason)
-            }
-            var current: AccessibilityNodeInfo? = node
-            var depth = 0
-            while (current != null && depth < 5) {
-                if (current.isClickable && current.isEnabled) {
-                    val ok = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    emitLog(if (ok) "✓ Clicked \"$target\"" else "✕ Failed click \"$target\"")
-                    AutomationHistoryManager.record(
-                        "click_text",
-                        "accessibility",
-                        if (ok) "Clicked \"$target\"" else "Click rejected by view",
-                        if (ok) AutomationStatus.EXECUTED else AutomationStatus.FAILED
-                    )
-                    return Pair(ok, if (ok) "Clicked \"$target\"" else "Click rejected by view")
+
+        // Prevent repeatedly scanning for the exact same nonexistent text back-to-back.
+        if (missingElementCooldown.isInCooldown(initialPkg, target)) {
+            val res = ActionResult(
+                ok = false,
+                errorCode = AutomationErrorCode.ELEMENT_NOT_FOUND,
+                message = "Skipped repeated search for missing \"$target\"",
+                diagnostics = "cooldown active, pkg=${initialPkg ?: "unknown"}"
+            )
+            emitLog(res.formatLogLine("⚠"))
+            return res
+        }
+
+        val startedMs = System.currentTimeMillis()
+        val maxAttempts = 2
+        var lastPkg = initialPkg
+        var lastWasNullRoot = false
+        var scannedNodeCount = 0
+
+        for (attempt in 1..maxAttempts) {
+            val roots = collectFreshWindowRoots()
+            if (roots.isEmpty()) {
+                lastWasNullRoot = true
+            } else {
+                lastWasNullRoot = false
+                for (root in roots) {
+                    val rootPkg = safeGetPackageName(root) ?: lastPkg
+                    lastPkg = rootPkg
+
+                    val (pkgAllowed, pkgReason) = AccessibilityActionGuard.canClickLabel(rootPkg, target, null)
+                    if (!pkgAllowed) {
+                        val res = ActionResult(
+                            ok = false,
+                            errorCode = AutomationErrorCode.SECURITY_BLOCKED,
+                            message = pkgReason,
+                            diagnostics = "pkg=${rootPkg ?: "unknown"}"
+                        )
+                        emitLog(res.formatLogLine())
+                        AutomationHistoryManager.record("click_text", "accessibility", pkgReason, AutomationStatus.BLOCKED_SECURITY)
+                        return res
+                    }
+
+                    val match = findBestClickableMatch(root, target)
+                    scannedNodeCount += match.scannedNodes
+                    val hitNode = match.node
+                    if (hitNode != null) {
+                        val (nodeAllowed, nodeReason) = AccessibilityActionGuard.canClickLabel(rootPkg, target, hitNode)
+                        if (!nodeAllowed) {
+                            val res = ActionResult(
+                                ok = false,
+                                errorCode = AutomationErrorCode.SECURITY_BLOCKED,
+                                message = nodeReason,
+                                diagnostics = "pkg=${rootPkg ?: "unknown"}"
+                            )
+                            emitLog(res.formatLogLine())
+                            AutomationHistoryManager.record("click_text", "accessibility", nodeReason, AutomationStatus.BLOCKED_SECURITY)
+                            return res
+                        }
+
+                        val clicked = tryClickNodeOrAncestor(hitNode, rootPkg, target)
+                        if (clicked.errorCode == AutomationErrorCode.SECURITY_BLOCKED) {
+                            emitLog(clicked.formatLogLine())
+                            AutomationHistoryManager.record("click_text", "accessibility", clicked.message, AutomationStatus.BLOCKED_SECURITY)
+                            return clicked
+                        }
+                        if (clicked.ok) {
+                            missingElementCooldown.clearMatch(rootPkg, target)
+                            val elapsed = System.currentTimeMillis() - startedMs
+                            val okRes = ActionResult(
+                                ok = true,
+                                errorCode = AutomationErrorCode.NONE,
+                                message = "Clicked \"$target\"",
+                                diagnostics = "attempt=$attempt, match=${match.source}, ${elapsed}ms"
+                            )
+                            emitLog(okRes.formatLogLine())
+                            AutomationHistoryManager.record("click_text", "accessibility", okRes.message, AutomationStatus.EXECUTED)
+                            return okRes
+                        }
+                        // Found a matching node but Android refused click — report failure honestly.
+                        emitLog(clicked.formatLogLine())
+                        AutomationHistoryManager.record("click_text", "accessibility", clicked.message, AutomationStatus.FAILED)
+                        return clicked
+                    }
                 }
-                current = current.parent
-                depth++
+            }
+
+            if (attempt < maxAttempts && (System.currentTimeMillis() - startedMs) < ELEMENT_SEARCH_TIMEOUT_MS) {
+                try {
+                    Thread.sleep(ELEMENT_RETRY_DELAY_MS)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
         }
-        emitLog("✕ Could not find clickable item matching \"$target\"")
-        return Pair(false, "No clickable item found matching \"$target\"")
+
+        val elapsed = System.currentTimeMillis() - startedMs
+        val errorCode = if (lastWasNullRoot) AutomationErrorCode.NO_ACTIVE_WINDOW else AutomationErrorCode.ELEMENT_NOT_FOUND
+        val msg = if (lastWasNullRoot) {
+            "No active accessibility window available"
+        } else {
+            "Could not find clickable item matching \"$target\""
+        }
+        val diag = "pkg=${lastPkg ?: "unknown"}, attempts=$maxAttempts, nodes=$scannedNodeCount, ${elapsed}ms"
+        if (!lastWasNullRoot) {
+            missingElementCooldown.recordMiss(lastPkg, target)
+        }
+        val failRes = ActionResult(ok = false, errorCode = errorCode, message = msg, diagnostics = diag)
+        emitLog(failRes.formatLogLine())
+        AutomationHistoryManager.record("click_text", "accessibility", "$msg ($diag)", AutomationStatus.FAILED)
+        return failRes
     }
 
     /**
@@ -324,36 +423,97 @@ class GestureAccessibilityService : AccessibilityService() {
      * Optionally submits the IME search/enter action on Android 11+ (API 30+).
      * Hard-blocked on password, OTP, PIN, CAPTCHA, and banking/payment screens via [AccessibilityActionGuard].
      */
-    fun typeText(text: String, submitSearch: Boolean = false): Pair<Boolean, String> {
-        val root = rootInActiveWindow ?: return Pair(false, "No active window root available")
-        val field = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?.takeIf { it.isEditable }
-            ?: findFirstEditableNode(root)
-            ?: return Pair(false, "No focused or editable text field found on screen")
+    fun typeText(text: String, submitSearch: Boolean = false): Pair<Boolean, String> =
+        typeTextDetailed(text, submitSearch).let { it.ok to it.message }
 
-        val pkg = _activePackageName.value
-        val (allowed, reason) = AccessibilityActionGuard.canTypeIntoNode(pkg, field)
+    fun typeTextDetailed(text: String, submitSearch: Boolean = false): ActionResult {
+        val actionName = if (submitSearch) "search" else "type_text"
+        val roots = collectFreshWindowRoots()
+        if (roots.isEmpty()) {
+            val res = ActionResult(
+                ok = false,
+                errorCode = AutomationErrorCode.NO_ACTIVE_WINDOW,
+                message = "No active window root available"
+            )
+            emitLog(res.formatLogLine())
+            AutomationHistoryManager.record(actionName, "accessibility", res.message, AutomationStatus.FAILED)
+            return res
+        }
+
+        var field: AccessibilityNodeInfo? = null
+        var fieldPkg: String? = _activePackageName.value
+        for (root in roots) {
+            val pkg = safeGetPackageName(root) ?: fieldPkg
+            val focused = try {
+                root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { safeIsEditable(it) }
+            } catch (_: Exception) {
+                null
+            }
+            val candidate = focused ?: findFirstEditableNode(root)
+            if (candidate != null) {
+                field = candidate
+                fieldPkg = pkg
+                break
+            }
+        }
+
+        if (field == null) {
+            val res = ActionResult(
+                ok = false,
+                errorCode = AutomationErrorCode.ELEMENT_NOT_FOUND,
+                message = "No focused or editable text field found on screen",
+                diagnostics = "pkg=${fieldPkg ?: "unknown"}"
+            )
+            emitLog(res.formatLogLine())
+            AutomationHistoryManager.record(actionName, "accessibility", res.message, AutomationStatus.FAILED)
+            return res
+        }
+
+        val (allowed, reason) = try {
+            AccessibilityActionGuard.canTypeIntoNode(fieldPkg, field)
+        } catch (_: Exception) {
+            false to "Blocked for security: stale or protected input field."
+        }
         if (!allowed) {
-            emitLog("⚠ $reason")
-            AutomationHistoryManager.record("type_text", "accessibility", reason, AutomationStatus.BLOCKED_SECURITY)
-            return Pair(false, reason)
+            val res = ActionResult(
+                ok = false,
+                errorCode = AutomationErrorCode.SECURITY_BLOCKED,
+                message = reason,
+                diagnostics = "pkg=${fieldPkg ?: "unknown"}"
+            )
+            emitLog(res.formatLogLine())
+            AutomationHistoryManager.record(actionName, "accessibility", reason, AutomationStatus.BLOCKED_SECURITY)
+            return res
         }
 
-        field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        }
-        var ok = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var ok = false
+        try {
+            field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            ok = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
 
-        // Fallback: clipboard paste if ACTION_SET_TEXT isn't accepted by a custom input
-        if (!ok) {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("ankita_input", text))
-            ok = field.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-        }
+            // Fallback: clipboard paste if ACTION_SET_TEXT isn't accepted by a custom input
+            if (!ok) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("ankita_input", text))
+                ok = field.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
 
-        if (ok && submitSearch && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            if (ok && submitSearch && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }
+        } catch (e: Exception) {
+            val res = ActionResult(
+                ok = false,
+                errorCode = AutomationErrorCode.ACTION_REJECTED,
+                message = "Text field became unavailable",
+                diagnostics = e.javaClass.simpleName
+            )
+            emitLog(res.formatLogLine())
+            AutomationHistoryManager.record(actionName, "accessibility", res.message, AutomationStatus.FAILED)
+            return res
         }
 
         val summary = when {
@@ -361,14 +521,20 @@ class GestureAccessibilityService : AccessibilityService() {
             ok -> "Typed text (length ${text.length})"
             else -> "Could not insert text into field"
         }
-        emitLog(if (ok) "✓ $summary" else "✕ $summary")
+        val res = ActionResult(
+            ok = ok,
+            errorCode = if (ok) AutomationErrorCode.NONE else AutomationErrorCode.ACTION_REJECTED,
+            message = summary,
+            diagnostics = "pkg=${fieldPkg ?: "unknown"}"
+        )
+        emitLog(res.formatLogLine())
         AutomationHistoryManager.record(
-            if (submitSearch) "search" else "type_text",
+            actionName,
             "accessibility",
             summary,
             if (ok) AutomationStatus.EXECUTED else AutomationStatus.FAILED
         )
-        return Pair(ok, summary)
+        return res
     }
 
     /**
@@ -377,12 +543,185 @@ class GestureAccessibilityService : AccessibilityService() {
     fun searchOnScreen(query: String): Pair<Boolean, String> =
         typeText(query, submitSearch = true)
 
-    private fun findFirstEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
-        if (node.isEditable && node.isEnabled && node.isVisibleToUser) return node
-        for (i in 0 until node.childCount) {
-            val found = findFirstEditableNode(node.getChild(i))
-            if (found != null) return found
+    fun searchOnScreenDetailed(query: String): ActionResult =
+        typeTextDetailed(query, submitSearch = true)
+
+    private data class MatchSearchOutcome(
+        val node: AccessibilityNodeInfo?,
+        val source: String,
+        val scannedNodes: Int
+    )
+
+    private fun currentActivePackage(): String? {
+        val freshRoot = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        }
+        return safeGetPackageName(freshRoot) ?: _activePackageName.value
+    }
+
+    private fun collectFreshWindowRoots(): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        try {
+            val active = rootInActiveWindow
+            if (active != null) {
+                try {
+                    active.refresh()
+                } catch (_: Exception) {
+                }
+                roots.add(active)
+            }
+        } catch (_: Exception) {
+        }
+
+        // Also inspect active application windows (supports split-screen / popups on tablets).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                val allWindows = windows ?: emptyList()
+                for (win in allWindows) {
+                    val winRoot = try {
+                        win.root
+                    } catch (_: Exception) {
+                        null
+                    } ?: continue
+                    if (roots.any { it == winRoot }) continue
+                    try {
+                        winRoot.refresh()
+                    } catch (_: Exception) {
+                    }
+                    roots.add(winRoot)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return roots
+    }
+
+    private fun findBestClickableMatch(root: AccessibilityNodeInfo, target: String): MatchSearchOutcome {
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        var bestSource = "none"
+        var scanned = 0
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+
+        while (queue.isNotEmpty() && scanned < MAX_TREE_NODES_PER_SCAN) {
+            val node = queue.removeFirst()
+            scanned++
+            try {
+                val visible = try {
+                    node.isVisibleToUser
+                } catch (_: Exception) {
+                    true
+                }
+                if (!visible) continue
+
+                val textStr = node.text?.toString()
+                val descStr = node.contentDescription?.toString()
+                val score = BridgeElementMatcher.matchScore(textStr, descStr, target)
+                if (score > bestScore) {
+                    bestNode = node
+                    bestScore = score
+                    bestSource = when {
+                        BridgeElementMatcher.matchScore(textStr, null, target) == score -> "text"
+                        else -> "contentDescription"
+                    }
+                    if (score == 2 && node.isClickable && node.isEnabled) {
+                        return MatchSearchOutcome(bestNode, bestSource, scanned)
+                    }
+                }
+
+                val childCount = node.childCount
+                for (i in 0 until childCount) {
+                    val child = try {
+                        node.getChild(i)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (child != null) queue.add(child)
+                }
+            } catch (_: Exception) {
+                // Skip stale/recycled node safely without aborting tree search
+            }
+        }
+        return MatchSearchOutcome(bestNode, bestSource, scanned)
+    }
+
+    private fun tryClickNodeOrAncestor(
+        node: AccessibilityNodeInfo,
+        activePackage: String?,
+        target: String
+    ): ActionResult {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 6) {
+            try {
+                val (allowed, reason) = AccessibilityActionGuard.canClickLabel(activePackage, target, current)
+                if (!allowed) {
+                    return ActionResult(false, AutomationErrorCode.SECURITY_BLOCKED, reason, "pkg=${activePackage ?: "unknown"}")
+                }
+                if (current.isClickable && current.isEnabled) {
+                    val ok = current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    return if (ok) {
+                        ActionResult(true, AutomationErrorCode.NONE, "Clicked \"$target\"")
+                    } else {
+                        ActionResult(false, AutomationErrorCode.ACTION_REJECTED, "Click rejected by view for \"$target\"", "depth=$depth")
+                    }
+                }
+                current = current.parent
+            } catch (e: Exception) {
+                return ActionResult(
+                    false,
+                    AutomationErrorCode.ACTION_REJECTED,
+                    "Node became stale while clicking \"$target\"",
+                    e.javaClass.simpleName
+                )
+            }
+            depth++
+        }
+        return ActionResult(
+            false,
+            AutomationErrorCode.ELEMENT_NOT_FOUND,
+            "Found \"$target\" text, but no clickable button container",
+            "pkg=${activePackage ?: "unknown"}"
+        )
+    }
+
+    private fun safeGetPackageName(node: AccessibilityNodeInfo?): String? = try {
+        node?.packageName?.toString()?.takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun safeIsEditable(node: AccessibilityNodeInfo): Boolean = try {
+        node.isEditable && node.isEnabled
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun findFirstEditableNode(root: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var scanned = 0
+        while (queue.isNotEmpty() && scanned < MAX_TREE_NODES_PER_SCAN) {
+            val node = queue.removeFirst()
+            scanned++
+            try {
+                if (node.isEditable && node.isEnabled && node.isVisibleToUser) return node
+                val count = node.childCount
+                for (i in 0 until count) {
+                    val child = try {
+                        node.getChild(i)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (child != null) queue.add(child)
+                }
+            } catch (_: Exception) {
+                // Skip stale node safely
+            }
         }
         return null
     }
@@ -811,7 +1150,12 @@ class GestureAccessibilityService : AccessibilityService() {
         private const val DEFAULT_SWIPE_DURATION_MS = 350L
         private const val DEFAULT_SCROLL_DURATION_MS = 400L
         private const val MAX_GESTURE_DURATION_MS = 60_000L
-        private const val MAX_LOG_ENTRIES = 25
+        private const val MAX_LOG_ENTRIES = 40
+        private const val ELEMENT_SEARCH_TIMEOUT_MS = 700L
+        private const val ELEMENT_RETRY_DELAY_MS = 180L
+        private const val MAX_TREE_NODES_PER_SCAN = 450
+
+        private val missingElementCooldown = MissingElementCooldown(cooldownMs = 3_500L, maxEntries = 24)
 
         @Volatile
         private var serviceRef: WeakReference<GestureAccessibilityService>? = null

@@ -14,20 +14,36 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Lightweight zero-dependency HTTP bridge client that connects the Android Companion
  * to Ankita's live voice server (/api/bridge/poll & /api/bridge/ack).
  *
- * When paired with the same 6-character code shown inside Ankita Talk Live,
- * spoken screen commands execute directly on the phone via [GestureAccessibilityService].
+ * Reliability guarantees:
+ * - Tracks explicit [BridgeConnectionState]: DISCONNECTED, RECONNECTING, CONNECTED.
+ * - Uses bounded exponential backoff to auto-reconnect without requiring an app restart.
+ * - Prevents duplicate concurrent poll loops via a monotonic generation counter.
+ * - Deduplicates repeated command IDs via [CommandDeduplicator].
+ * - Sends structured [AutomationErrorCode] values in /api/bridge/ack.
  */
 class CompanionBridgeClient(private val scope: CoroutineScope) {
 
     private var pollJob: Job? = null
+    private val sessionGeneration = AtomicLong(0L)
+    private val backoff = ReconnectBackoff(baseMs = 900L, maxMs = 15_000L)
+    private val deduplicator = CommandDeduplicator(windowMs = 6_000L, maxEntries = 64)
+
+    @Volatile
+    private var lastBaseUrl: String = ""
+    @Volatile
+    private var lastPairCode: String = ""
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+    private val _connectionState = MutableStateFlow(BridgeConnectionState.DISCONNECTED)
+    val connectionState: StateFlow<BridgeConnectionState> = _connectionState.asStateFlow()
 
     private val _statusText = MutableStateFlow("Disconnected")
     val statusText: StateFlow<String> = _statusText.asStateFlow()
@@ -71,7 +87,6 @@ class CompanionBridgeClient(private val scope: CoroutineScope) {
     }
 
     fun start(rawBaseUrl: String, rawPairCode: String) {
-        stop()
         var baseUrl = rawBaseUrl.trim().trimEnd('/')
         // Strip accidentally pasted /api/... subpaths or query strings
         val apiIdx = baseUrl.indexOf("/api/")
@@ -80,20 +95,36 @@ class CompanionBridgeClient(private val scope: CoroutineScope) {
 
         val pairCode = rawPairCode.trim().uppercase()
         if (!baseUrl.startsWith("https://") && !baseUrl.startsWith("http://")) {
+            _connectionState.value = BridgeConnectionState.DISCONNECTED
             _statusText.value = "Enter a valid https:// or http:// server URL"
             return
         }
         if (pairCode.length < 4) {
+            _connectionState.value = BridgeConnectionState.DISCONNECTED
             _statusText.value = "Pair code must be 4-12 characters"
             return
         }
 
+        // Prevent duplicate connections if already polling the exact same endpoint + code.
+        if (_isRunning.value && pollJob?.isActive == true && lastBaseUrl == baseUrl && lastPairCode == pairCode) {
+            return
+        }
+
+        stop(silent = true)
+        lastBaseUrl = baseUrl
+        lastPairCode = pairCode
+        backoff.reset()
+        val gen = sessionGeneration.incrementAndGet()
+
         _isRunning.value = true
+        _connectionState.value = BridgeConnectionState.RECONNECTING
         _statusText.value = "Connecting ($pairCode)..."
-        GestureAccessibilityService.emitLog("Bridge started for $pairCode")
+        GestureAccessibilityService.emitLog("Bridge connecting ($pairCode)")
 
         pollJob = scope.launch(Dispatchers.IO) {
-            while (isActive) {
+            var wasConnected = false
+            while (isActive && sessionGeneration.get() == gen) {
+                var nextDelayMs = 650L
                 try {
                     val encoded = URLEncoder.encode(pairCode, "UTF-8")
                     val conn = (URL("$baseUrl/api/bridge/poll?pairCode=$encoded").openConnection() as HttpURLConnection).apply {
@@ -109,12 +140,18 @@ class CompanionBridgeClient(private val scope: CoroutineScope) {
                     if (code in listOf(301, 302, 303, 307, 308)) {
                         val loc = conn.getHeaderField("Location") ?: ""
                         conn.disconnect()
-                        _statusText.value = if (loc.contains("cookie_check") || loc.contains("accounts.google")) {
-                            "Blocked by AI Studio login redirect. Use Direct Phone Mode (127.0.0.1:8765) in Chrome on this phone, or a deployed public URL."
-                        } else {
-                            "Server redirected (HTTP $code). Use your direct public backend URL."
+                        if (wasConnected) {
+                            GestureAccessibilityService.emitLog("✕ [BRIDGE_DISCONNECTED] Server redirected (HTTP $code)")
+                            wasConnected = false
                         }
-                        delay(2500L)
+                        _connectionState.value = BridgeConnectionState.RECONNECTING
+                        _statusText.value = if (loc.contains("cookie_check") || loc.contains("accounts.google")) {
+                            "Blocked by AI Studio login redirect. Use Direct Phone Mode (127.0.0.1:8765) in Chrome on this tablet, or a deployed public URL."
+                        } else {
+                            "Server redirected (HTTP $code). Retrying..."
+                        }
+                        nextDelayMs = backoff.nextDelayMs()
+                        delay(nextDelayMs)
                         continue
                     }
 
@@ -123,50 +160,111 @@ class CompanionBridgeClient(private val scope: CoroutineScope) {
                         conn.disconnect()
                         val trimmed = body.trimStart()
                         if (contentType.contains("text/html") || trimmed.startsWith("<")) {
+                            if (wasConnected) {
+                                GestureAccessibilityService.emitLog("✕ [BRIDGE_DISCONNECTED] Received HTML login page instead of JSON")
+                                wasConnected = false
+                            }
+                            _connectionState.value = BridgeConnectionState.RECONNECTING
                             _statusText.value =
-                                "Server returned an HTML login page instead of JSON. Use Direct Phone Mode (127.0.0.1:8765) in Chrome on this phone, or a published public URL."
-                            delay(2500L)
+                                "Server returned HTML login page instead of JSON. Use Direct Phone Mode (127.0.0.1:8765) or a published public URL."
+                            nextDelayMs = backoff.nextDelayMs()
+                            delay(nextDelayMs)
                             continue
                         }
                         val json = JSONObject(body)
-                        _statusText.value = "Live Connected ($pairCode)"
+                        backoff.reset()
+                        if (!wasConnected) {
+                            wasConnected = true
+                            GestureAccessibilityService.emitLog("✓ Bridge connected ($pairCode)")
+                        }
+                        _connectionState.value = BridgeConnectionState.CONNECTED
+                        _statusText.value = "Connected ($pairCode)"
                         if (!json.isNull("command")) {
                             val cmd = json.getJSONObject("command")
                             handleCommand(baseUrl, pairCode, cmd)
                         }
                     } else {
                         conn.disconnect()
-                        _statusText.value = "Server HTTP $code — check URL & pair code"
+                        if (wasConnected) {
+                            GestureAccessibilityService.emitLog("⚠ [BRIDGE_DISCONNECTED] Server HTTP $code — reconnecting")
+                            wasConnected = false
+                        }
+                        _connectionState.value = BridgeConnectionState.RECONNECTING
+                        _statusText.value = "Reconnecting (HTTP $code)..."
+                        nextDelayMs = backoff.nextDelayMs()
                     }
                 } catch (e: Exception) {
                     val msg = e.message ?: "network error"
+                    if (wasConnected) {
+                        GestureAccessibilityService.emitLog("⚠ [BRIDGE_DISCONNECTED] $msg — reconnecting")
+                        wasConnected = false
+                    }
+                    _connectionState.value = BridgeConnectionState.RECONNECTING
+                    nextDelayMs = backoff.nextDelayMs()
                     _statusText.value = if (msg.contains("<!doctype", ignoreCase = true) || msg.contains("JSONObject", ignoreCase = true)) {
-                        "Server returned HTML instead of JSON. Use Direct Phone Mode (127.0.0.1:8765) in Chrome on this phone, or a published public URL."
+                        "Server returned HTML instead of JSON. Use Direct Phone Mode (127.0.0.1:8765) or a published public URL."
                     } else {
-                        "Waiting for server: $msg"
+                        "Reconnecting in ${nextDelayMs / 1000}s ($msg)"
                     }
                 }
-                delay(650L)
+                if (isActive && sessionGeneration.get() == gen) {
+                    delay(nextDelayMs)
+                }
             }
         }
     }
 
-    fun stop() {
+    /**
+     * Re-establishes the remote bridge automatically when the app resumes after backgrounding
+     * if a valid URL and pair code were previously started.
+     */
+    fun ensureConnectedIfConfigured() {
+        if (!_isRunning.value && lastBaseUrl.isNotBlank() && lastPairCode.length >= 4) {
+            start(lastBaseUrl, lastPairCode)
+        }
+    }
+
+    fun stop(silent: Boolean = false) {
+        sessionGeneration.incrementAndGet()
         pollJob?.cancel()
         pollJob = null
-        if (_isRunning.value) {
-            _isRunning.value = false
+        val wasActive = _isRunning.value || _connectionState.value != BridgeConnectionState.DISCONNECTED
+        _isRunning.value = false
+        _connectionState.value = BridgeConnectionState.DISCONNECTED
+        if (wasActive && !silent) {
             _statusText.value = "Disconnected"
-            GestureAccessibilityService.emitLog("Bridge disconnected")
+            GestureAccessibilityService.emitLog("⚠ [BRIDGE_DISCONNECTED] Bridge disconnected")
         }
     }
 
     private fun handleCommand(baseUrl: String, pairCode: String, cmd: JSONObject) {
         val id = cmd.optString("id", "")
         val action = cmd.optString("action", "")
+        val dedupKey = id.ifBlank { "${action}:${cmd.optString("text", "")}" }
+        if (!deduplicator.shouldExecute(dedupKey)) {
+            GestureAccessibilityService.emitLog("⚠ [DUPLICATE_IGNORED] Skipped duplicate command $action ($id)")
+            postAck(
+                baseUrl,
+                pairCode,
+                id,
+                "ignored",
+                "Duplicate command skipped",
+                AutomationErrorCode.DUPLICATE_IGNORED
+            )
+            return
+        }
+
         val service = GestureAccessibilityService.instance
-        if (service == null) {
-            postAck(baseUrl, pairCode, id, "error", "Accessibility Service is not enabled")
+        if (service == null || !GestureAccessibilityService.isConnected.value) {
+            GestureAccessibilityService.emitLog("✕ [BRIDGE_DISCONNECTED] Accessibility Service not bound for $action")
+            postAck(
+                baseUrl,
+                pairCode,
+                id,
+                "error",
+                "Accessibility Service is not enabled",
+                AutomationErrorCode.BRIDGE_DISCONNECTED
+            )
             return
         }
 
@@ -179,31 +277,36 @@ class CompanionBridgeClient(private val scope: CoroutineScope) {
 
         when (action) {
             "tap" -> service.tapNormalized(x, y) { status ->
-                postAck(baseUrl, pairCode, id, ackStatus(status), status.toString())
+                val (ack, errCode) = ackOutcome(status)
+                postAck(baseUrl, pairCode, id, ack, status.toString(), errCode)
             }
             "long_press" -> service.longPressNormalized(x, y, durationMs.coerceAtLeast(500L)) { status ->
-                postAck(baseUrl, pairCode, id, ackStatus(status), status.toString())
+                val (ack, errCode) = ackOutcome(status)
+                postAck(baseUrl, pairCode, id, ack, status.toString(), errCode)
             }
             "swipe" -> service.swipeNormalized(x, y, endX, endY, durationMs) { status ->
-                postAck(baseUrl, pairCode, id, ackStatus(status), status.toString())
+                val (ack, errCode) = ackOutcome(status)
+                postAck(baseUrl, pairCode, id, ack, status.toString(), errCode)
             }
             "scroll_down" -> service.scrollDown(durationMs) { status ->
-                postAck(baseUrl, pairCode, id, ackStatus(status), status.toString())
+                val (ack, errCode) = ackOutcome(status)
+                postAck(baseUrl, pairCode, id, ack, status.toString(), errCode)
             }
             "scroll_up" -> service.scrollUp(durationMs) { status ->
-                postAck(baseUrl, pairCode, id, ackStatus(status), status.toString())
+                val (ack, errCode) = ackOutcome(status)
+                postAck(baseUrl, pairCode, id, ack, status.toString(), errCode)
             }
             "click_text" -> {
-                val (ok, msg) = service.clickNodeByText(text)
-                postAck(baseUrl, pairCode, id, if (ok) "ok" else "error", msg)
+                val res = service.clickNodeByTextDetailed(text)
+                postAck(baseUrl, pairCode, id, if (res.ok) "ok" else "error", res.message, res.errorCode)
             }
             "type_text" -> {
-                val (ok, msg) = service.typeText(text, submitSearch = false)
-                postAck(baseUrl, pairCode, id, if (ok) "ok" else "error", msg)
+                val res = service.typeTextDetailed(text, submitSearch = false)
+                postAck(baseUrl, pairCode, id, if (res.ok) "ok" else "error", res.message, res.errorCode)
             }
             "search" -> {
-                val (ok, msg) = service.searchOnScreen(text)
-                postAck(baseUrl, pairCode, id, if (ok) "ok" else "error", msg)
+                val res = service.searchOnScreenDetailed(text)
+                postAck(baseUrl, pairCode, id, if (res.ok) "ok" else "error", res.message, res.errorCode)
             }
             "press_back" -> {
                 val ok = service.performBack()
@@ -264,23 +367,38 @@ class CompanionBridgeClient(private val scope: CoroutineScope) {
                 val (ok, msg) = service.setNativeTimer(secs, parts.getOrElse(1) { "" })
                 postAck(baseUrl, pairCode, id, if (ok) "ok" else "error", msg)
             }
-            else -> postAck(baseUrl, pairCode, id, "error", "Unsupported action: $action")
+            else -> postAck(
+                baseUrl,
+                pairCode,
+                id,
+                "error",
+                "Unsupported action: $action",
+                AutomationErrorCode.INVALID_INPUT
+            )
         }
     }
 
-    private fun ackStatus(status: GestureDispatchStatus): String = when (status) {
-        is GestureDispatchStatus.Completed -> "ok"
-        is GestureDispatchStatus.Cancelled -> "cancelled"
-        is GestureDispatchStatus.Rejected -> "error"
+    private fun ackOutcome(status: GestureDispatchStatus): Pair<String, AutomationErrorCode> = when (status) {
+        is GestureDispatchStatus.Completed -> "ok" to AutomationErrorCode.NONE
+        is GestureDispatchStatus.Cancelled -> "cancelled" to AutomationErrorCode.ACTION_REJECTED
+        is GestureDispatchStatus.Rejected -> "error" to AutomationErrorCode.ACTION_REJECTED
     }
 
-    private fun postAck(baseUrl: String, pairCode: String, id: String, status: String, message: String) {
+    private fun postAck(
+        baseUrl: String,
+        pairCode: String,
+        id: String,
+        status: String,
+        message: String,
+        errorCode: AutomationErrorCode = if (status == "ok") AutomationErrorCode.NONE else AutomationErrorCode.ACTION_REJECTED
+    ) {
         scope.launch(Dispatchers.IO) {
             try {
                 val payload = JSONObject().apply {
                     put("pairCode", pairCode)
                     put("id", id)
                     put("status", status)
+                    put("errorCode", errorCode.name)
                     put("message", message.take(200))
                 }.toString()
                 val conn = (URL("$baseUrl/api/bridge/ack").openConnection() as HttpURLConnection).apply {

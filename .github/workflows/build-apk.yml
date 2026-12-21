@@ -13,6 +13,9 @@ on:
       - ".github/workflows/build-apk.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-apk:
     name: Test & Build Debug APK (android-companion)
@@ -33,12 +36,26 @@ jobs:
           java-version: "17"
 
       - name: Set up Android SDK (API 35)
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
 
-      - name: Install Android SDK platform 35 & build-tools
+      - name: Verify Android SDK environment
+        shell: bash
         run: |
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_DIR" ] || [ ! -d "$SDK_DIR" ]; then
+            echo "::error::Android SDK directory not found (ANDROID_HOME='$ANDROID_HOME', ANDROID_SDK_ROOT='$ANDROID_SDK_ROOT')"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          test -d "$SDK_DIR/platform-tools" || { echo "::error::Missing $SDK_DIR/platform-tools"; exit 1; }
+          test -d "$SDK_DIR/platforms/android-35" || { echo "::error::Missing $SDK_DIR/platforms/android-35"; exit 1; }
+          test -d "$SDK_DIR/build-tools/35.0.0" || { echo "::error::Missing $SDK_DIR/build-tools/35.0.0"; exit 1; }
+          echo "Verified Android SDK at $SDK_DIR (platform-tools, platforms/android-35, build-tools/35.0.0)"
 
       - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4

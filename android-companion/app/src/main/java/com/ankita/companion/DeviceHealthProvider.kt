@@ -53,7 +53,7 @@ object DeviceHealthProvider {
         val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
         val tempTenths = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
-        val tempC = if (tempTenths > 0) round(tempTenths) / 10.0 else null
+        val tempC = if (tempTenths > 0) round(tempTenths.toDouble()) / 10.0 else null
 
         val (ramUsedGb, ramTotalGb) = try {
             val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager

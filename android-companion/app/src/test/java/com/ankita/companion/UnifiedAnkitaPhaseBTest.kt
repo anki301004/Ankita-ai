@@ -284,7 +284,7 @@ class UnifiedAnkitaPhaseBTest {
 
     @Test
     fun chatHistoryCryptoPolicyRejectsMalformedIvAndClassifiesKeyFailures() {
-        val decoder = Base64.getDecoder()::decode
+        val decoder: (String) -> ByteArray = Base64.getDecoder()::decode
         val encoder = Base64.getEncoder()::encodeToString
 
         val goodIv = ByteArray(12) { it.toByte() }

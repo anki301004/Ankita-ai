@@ -100,6 +100,8 @@ import com.ankita.companion.ui.AnkitaColors
 import com.ankita.companion.ui.AnkitaDestination
 import com.ankita.companion.ui.AnkitaLayoutPolicy
 import com.ankita.companion.ui.AnkitaNavigationState
+import com.ankita.companion.ui.AnkitaOrb
+import com.ankita.companion.ui.AnkitaOrbState
 import com.ankita.companion.ui.AnkitaShellStatus
 import com.ankita.companion.ui.AnkitaTheme
 import com.ankita.companion.ui.ControlSection
@@ -520,7 +522,7 @@ private fun GestureCompanionScreen() {
                             navState = navState.navigateToControl(section)
                         }
                     )
-                    HorizontalDivider(color = BorderHairline)
+                    HorizontalDivider(color = AnkitaColors.Teal.copy(alpha = 0.55f))
 
                     Column(
                         modifier = Modifier
@@ -2003,6 +2005,11 @@ private fun AnkitaGlobalHeaderBar(
         controlState.paused -> WarnAmber
         else -> SuccessGreen
     }
+    val orbState = when {
+        controlState.emergencyStopped -> AnkitaOrbState.STOPPED
+        controlState.paused -> AnkitaOrbState.PAUSED
+        else -> AnkitaOrbState.IDLE
+    }
     val subtitleText = if (navState.selectedDestination == AnkitaDestination.CONTROL) {
         "${navState.selectedDestination.subtitle} · ${navState.selectedControlSection.label}"
     } else {
@@ -2021,42 +2028,53 @@ private fun AnkitaGlobalHeaderBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AnkitaOrb(
+                    size = if (isTabletWide) 38.dp else 32.dp,
+                    state = orbState,
+                    contentDescription = "ANKITA AI"
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "ANKITA AI",
+                            fontSize = if (isTabletWide) 20.sp else 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(safetyColor.copy(alpha = 0.16f))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = safetyLabel,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                color = safetyColor,
+                                maxLines = 1
+                            )
+                        }
+                    }
                     Text(
-                        text = "ANKITA AI",
-                        fontSize = if (isTabletWide) 20.sp else 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary,
+                        text = subtitleText,
+                        fontSize = 11.sp,
+                        color = TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(safetyColor.copy(alpha = 0.16f))
-                            .padding(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = safetyLabel,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            color = safetyColor,
-                            maxLines = 1
-                        )
-                    }
                 }
-                Text(
-                    text = subtitleText,
-                    fontSize = 11.sp,
-                    color = TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
 
             Row(

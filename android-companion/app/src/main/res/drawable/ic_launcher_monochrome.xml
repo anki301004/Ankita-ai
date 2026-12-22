@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Monochrome themed icon layer derived from original public/icon.svg geometry
+    (4-point star + geometric A prism + orbital arc), scaled into the 66dp safe zone.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.1875"
+        android:scaleY="0.1875"
+        android:translateX="6"
+        android:translateY="6">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillAlpha="0.38"
+            android:pathData="M256,96 L296,216 L416,256 L296,296 L256,416 L216,296 L96,256 L216,216 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M256,132 L348,352 Q356,370 338,370 L300,370 Q288,370 282,356 L256,292 L230,356 Q224,370 212,370 L174,370 Q156,370 164,352 Z M256,214 L236,268 L276,268 Z" />
+        <path
+            android:pathData="M168,294 C216,338 304,330 344,260"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="12"
+            android:strokeLineCap="round" />
+    </group>
+</vector>

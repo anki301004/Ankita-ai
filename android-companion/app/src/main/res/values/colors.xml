@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Original ANKITA AI branding tokens (aligned with manifest.webmanifest & icon.svg) -->
+    <color name="ankita_bg_amoled">#05070D</color>
+    <color name="ankita_brand_teal">#0F5C6E</color>
+    <color name="ankita_brand_teal_deep">#071921</color>
+    <color name="ankita_brand_cyan">#22D3EE</color>
+    <color name="ankita_brand_purple">#A855F7</color>
+</resources>

@@ -2,6 +2,7 @@ package com.ankita.companion
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -2702,7 +2703,7 @@ class AnkitaCompanionLogicTest {
     fun voicePreferencesBatchStoreWritesAllSettingsAtomicallyAndVerifiesReadback() {
         val batchStore = BatchInMemoryKvStore()
         val desired = VoiceSettings(
-            recognitionLanguage = VoiceRecognitionLanguage.HINDI,
+            recognitionLanguage = VoiceRecognitionLanguage.HINDI_IN,
             ttsMode = VoiceTtsMode.LOCAL_ONLY,
             voiceName = "Aoede",
             speechRate = 1.15f,

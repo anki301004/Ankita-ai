@@ -86,5 +86,13 @@ object VoiceSessionManager {
         return if (hasDevanagari) "hi-IN" else "en-IN"
     }
 
+    fun clearForRevoke() {
+        suppressMicUntilMs = 0L
+        _lastTranscript.value = ""
+        _lastReply.value = ""
+        _lastError.value = null
+        _state.value = VoiceSessionState.IDLE
+    }
+
     fun normalize(text: String): String = text.lowercase(Locale.ROOT).trim()
 }

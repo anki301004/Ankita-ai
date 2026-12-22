@@ -143,10 +143,15 @@ private fun GestureCompanionScreen() {
     val wakeStatus by WakeWordService.status.collectAsState()
     val wakeLastHeard by WakeWordService.lastHeard.collectAsState()
     val wakeLastReply by WakeWordService.lastReply.collectAsState()
+    val wakeDiagnostics by WakeWordService.diagnostics.collectAsState()
     val liveVoice by LiveVoiceStateStore.snapshot.collectAsState()
     val pendingConfirmations by ActionConfirmationManager.pending.collectAsState()
     val automationHistory by AutomationHistoryManager.records.collectAsState()
     var permSnapshot by remember { mutableStateOf(PermissionManager.snapshot(context)) }
+    var voiceSettings by remember { mutableStateOf(VoicePreferences.load(context)) }
+    var showVoiceSettings by remember { mutableStateOf(false) }
+    var voiceSettingsFeedback by remember { mutableStateOf<String?>(null) }
+    var historyFeedback by remember { mutableStateOf<String?>(null) }
     var pendingPttAction by remember { mutableStateOf(false) }
     var pendingLiveOverlayAction by remember { mutableStateOf(false) }
 
@@ -157,12 +162,22 @@ private fun GestureCompanionScreen() {
         val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
             PermissionManager.hasRecordAudio(context)
         if (micGranted) {
-            if (pendingLiveOverlayAction) {
-                pendingLiveOverlayAction = false
-                WakeWordService.startLiveSession(context, "en-IN")
-            } else if (pendingPttAction) {
-                pendingPttAction = false
-                WakeWordService.listenSingleCommand(context, "en-IN")
+            val pendingAction = when {
+                pendingLiveOverlayAction -> "voice_start"
+                pendingPttAction -> "listen_command"
+                else -> "wake_standby"
+            }
+            val gate = AutomationControlState.checkExecutionAllowed(pendingAction)
+            val wasLive = pendingLiveOverlayAction
+            val wasPtt = pendingPttAction
+            pendingLiveOverlayAction = false
+            pendingPttAction = false
+            if (!gate.ok) {
+                GestureAccessibilityService.emitLog(gate.formatLogLine("⚠"))
+            } else if (wasLive) {
+                WakeWordService.startLiveSession(context, voiceSettings.recognitionLanguage.bcp47Tag)
+            } else if (wasPtt) {
+                WakeWordService.listenSingleCommand(context, voiceSettings.recognitionLanguage.bcp47Tag)
             } else {
                 WakeWordService.start(context)
             }
@@ -236,6 +251,7 @@ private fun GestureCompanionScreen() {
                     isResumed = true
                     isSettingEnabled = AccessibilityStatusHelper.isServiceEnabled(context)
                     permSnapshot = PermissionManager.snapshot(context)
+                    voiceSettings = VoicePreferences.load(context)
                     deviceHealth = DeviceHealthProvider.readSnapshot(context)
                     localBridgeRunning = LocalBridgeServer.isRunning()
                     localBrowserConnected = LocalBridgeServer.isBrowserConnected()
@@ -254,7 +270,7 @@ private fun GestureCompanionScreen() {
 
     fun triggerEmergencyStopAll() {
         AutomationControlState.triggerEmergencyStop("Emergency Stop activated by user")
-        WakeWordService.stop(context)
+        WakeWordService.forceStopForEmergencyStop(context)
         bridgeClient.stop(silent = false)
         val cancelled = ActionConfirmationManager.cancelAll("Cancelled by Emergency Stop")
         GestureAccessibilityService.emitLog(
@@ -271,7 +287,7 @@ private fun GestureCompanionScreen() {
     }
 
     fun revokeAndClearAll() {
-        WakeWordService.stop(context)
+        WakeWordService.clearVoiceBuffersForRevoke(context)
         bridgeClient.revoke()
         ActionConfirmationManager.cancelAll("Cancelled on connection revoke")
         val revokeResult = SecureDeviceStore.revokeAndClear(context)
@@ -419,6 +435,9 @@ private fun GestureCompanionScreen() {
                             deviceId = storedCreds.deviceId,
                             onTogglePause = { paused ->
                                 AutomationControlState.setPaused(paused)
+                                if (paused) {
+                                    WakeWordService.forcePauseForPauseAll(context)
+                                }
                                 GestureAccessibilityService.emitLog(
                                     if (paused) "⚠ All automation paused by user"
                                     else "✓ Automation resumed by user"
@@ -599,8 +618,11 @@ private fun GestureCompanionScreen() {
                 ) {
                     Button(
                         onClick = {
-                            if (PermissionManager.hasRecordAudio(context)) {
-                                WakeWordService.listenSingleCommand(context, "en-IN")
+                            val gate = AutomationControlState.checkExecutionAllowed("listen_command")
+                            if (!gate.ok) {
+                                GestureAccessibilityService.emitLog(gate.formatLogLine("⚠"))
+                            } else if (PermissionManager.hasRecordAudio(context)) {
+                                WakeWordService.listenSingleCommand(context, voiceSettings.recognitionLanguage.bcp47Tag)
                             } else {
                                 pendingPttAction = true
                                 wakePermissionLauncher.launch(
@@ -613,7 +635,7 @@ private fun GestureCompanionScreen() {
                                 )
                             }
                         },
-                        enabled = !controlState.emergencyStopped,
+                        enabled = !controlState.isExecutionBlocked,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = CyanAccent,
                             contentColor = AmoledBg
@@ -651,6 +673,79 @@ private fun GestureCompanionScreen() {
                     text = "Engine: ${wakeEngineState.name}. Zero cloud audio upload, zero fake SpeechRecognizer wake loop. Use Talk Now for Hindi/Hinglish/English commands (say \"Ruko\", \"Stop\", or \"Cancel\" to halt).",
                     fontSize = 11.sp,
                     color = TextSecondary
+                )
+            }
+
+            // Stage 2D: Live Voice Intelligence Dashboard & Voice Settings
+            LiveVoiceStatusCard(
+                isWideScreen = isTabletWide,
+                liveVoice = liveVoice,
+                settings = voiceSettings,
+                diagnostics = wakeDiagnostics,
+                micGranted = permSnapshot.recordAudioGranted,
+                wakeRunning = wakeRunning,
+                controlState = controlState,
+                historyFeedback = historyFeedback,
+                settingsExpanded = showVoiceSettings,
+                onStartListening = {
+                    val gate = AutomationControlState.checkExecutionAllowed("listen_command")
+                    if (!gate.ok) {
+                        GestureAccessibilityService.emitLog(gate.formatLogLine("⚠"))
+                    } else if (PermissionManager.hasRecordAudio(context)) {
+                        historyFeedback = null
+                        WakeWordService.listenSingleCommand(context, voiceSettings.recognitionLanguage.bcp47Tag)
+                    } else {
+                        pendingPttAction = true
+                        wakePermissionLauncher.launch(
+                            buildList {
+                                add(Manifest.permission.RECORD_AUDIO)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    add(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            }.toTypedArray()
+                        )
+                    }
+                },
+                onStopListening = { WakeWordService.stopListening(context) },
+                onToggleMute = { WakeWordService.toggleMute(context) },
+                onTogglePause = { WakeWordService.togglePause(context) },
+                onEndSession = { WakeWordService.stop(context) },
+                onClearHistory = {
+                    WakeWordService.clearVoiceHistory()
+                    historyFeedback = "Voice history cleared (in-memory only)."
+                    GestureAccessibilityService.emitLog("✓ Cleared in-memory voice conversation history")
+                },
+                onToggleSettings = { showVoiceSettings = !showVoiceSettings }
+            )
+
+            if (showVoiceSettings) {
+                VoiceSettingsCard(
+                    settings = voiceSettings,
+                    diagnostics = wakeDiagnostics,
+                    liveVoice = liveVoice,
+                    micGranted = permSnapshot.recordAudioGranted,
+                    feedbackMessage = voiceSettingsFeedback,
+                    onSaveSettings = { next ->
+                        val normalized = VoiceDashboardHelper.validateAndNormalize(next)
+                        val saved = VoicePreferences.save(context, normalized)
+                        if (saved) {
+                            voiceSettings = normalized
+                            WakeWordService.applyVoiceSettingsNow()
+                            voiceSettingsFeedback = "Saved: ${normalized.recognitionLanguage.displayLabel} · ${normalized.voiceName} · ${VoiceDashboardHelper.formatMultiplierLabel(normalized.speechRate)}"
+                        } else {
+                            voiceSettingsFeedback = "Failed to save voice settings — storage write failed."
+                        }
+                    },
+                    onResetDefaults = {
+                        val resetOk = VoicePreferences.reset(context)
+                        if (resetOk) {
+                            voiceSettings = VoicePreferences.load(context)
+                            WakeWordService.applyVoiceSettingsNow()
+                            voiceSettingsFeedback = "Voice settings reset to defaults."
+                        } else {
+                            voiceSettingsFeedback = "Failed to reset voice settings."
+                        }
+                    }
                 )
             }
 
@@ -701,21 +796,26 @@ private fun GestureCompanionScreen() {
                         onClick = {
                             if (liveVoice.sessionActive) {
                                 WakeWordService.stop(context)
-                            } else if (PermissionManager.hasRecordAudio(context)) {
-                                WakeWordService.startLiveSession(context, "en-IN")
                             } else {
-                                pendingLiveOverlayAction = true
-                                wakePermissionLauncher.launch(
-                                    buildList {
-                                        add(Manifest.permission.RECORD_AUDIO)
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                            add(Manifest.permission.POST_NOTIFICATIONS)
-                                        }
-                                    }.toTypedArray()
-                                )
+                                val gate = AutomationControlState.checkExecutionAllowed("voice_start")
+                                if (!gate.ok) {
+                                    GestureAccessibilityService.emitLog(gate.formatLogLine("⚠"))
+                                } else if (PermissionManager.hasRecordAudio(context)) {
+                                    WakeWordService.startLiveSession(context, voiceSettings.recognitionLanguage.bcp47Tag)
+                                } else {
+                                    pendingLiveOverlayAction = true
+                                    wakePermissionLauncher.launch(
+                                        buildList {
+                                            add(Manifest.permission.RECORD_AUDIO)
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                add(Manifest.permission.POST_NOTIFICATIONS)
+                                            }
+                                        }.toTypedArray()
+                                    )
+                                }
                             }
                         },
-                        enabled = !controlState.emergencyStopped || liveVoice.sessionActive,
+                        enabled = !controlState.isExecutionBlocked || liveVoice.sessionActive,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (liveVoice.sessionActive) Color(0xFFEF4444) else PurpleAccent,
                             contentColor = TextPrimary

@@ -21,29 +21,77 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Persistent Android 12+ foreground voice & Gemini Live-style background overlay service.
  *
- * KEY GUARANTEES:
- * - Single foreground service instance owning microphone, AudioFocus, floating overlay, and AI turn loop.
- * - Preserves full Wake Word honesty: never runs a fake SpeechRecognizer wake-word loop.
- * - Continuous Gemini Live-style mode ONLY runs when the user explicitly starts a live session.
- * - Uses existing ANKITA /api/chat backend (zero API keys in APK, full multi-provider failover).
- * - Handles Mute/Unmute, Pause/Resume, barge-in Stop/Ruko, phone/VoIP calls, headsets,
- *   network drop/recovery, permission revocation, and complete resource release on End.
+ * Stage 2C integrates the single unified voice pipeline:
+ * - [TtsProviderRouter] wiring [CloudTtsClient] (`POST /api/tts`, zero keys, in-memory) with
+ *   [TextToSpeechManager] (`hi-IN` / `en-IN` native fallback, coordinated with [AudioFocusController]).
+ * - [SentenceStreamDispatcher] connected to `/api/chat` SSE for early sentence-by-sentence speech
+ *   without silently truncating AI responses.
+ * - [VoicePreferences] actively controlling provider mode, recognition language, voice name,
+ *   speech rate, pitch, barge-in mode, and idle auto-sleep timeout.
+ * - [SafeBargeInCoordinator] for turn-fenced, feedback-safe interruption (no false AEC claims).
+ * - [ContinuousVoiceLoopStateMachine] + [VoiceTurnPolicy] for bounded LISTENING -> THINKING ->
+ *   SPEAKING -> LISTENING cycling with exponential retry backoff and idle auto-sleep.
+ * - Synchronous safety hooks for Emergency Stop, Pause All, and Revoke buffer clearing.
  */
+/**
+ * Honest real-time diagnostics exposed by [WakeWordService] to the companion dashboard.
+ * Never reports fake or hardcoded operational claims.
+ */
+data class VoiceRuntimeDiagnostics(
+    val currentTtsProvider: String = "Idle",
+    val hindiVoiceStatus: String = "Not initialized yet",
+    val autoSleeping: Boolean = false,
+    val fallbackReason: String? = null,
+    val inQuotaCooldown: Boolean = false
+)
+
 class WakeWordService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val aiExecutor = Executors.newSingleThreadExecutor()
+    private val aiExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ankita-ai-turn").apply { isDaemon = true }
+    }
+    private val ttsExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ankita-tts-dispatch").apply { isDaemon = true }
+    }
 
+    private val voiceTurnPolicy = VoiceTurnPolicy()
+    private val loopController = ContinuousVoiceLoopStateMachine(
+        turnPolicy = voiceTurnPolicy,
+        safetyBlockedProvider = { AutomationControlState.isExecutionBlocked() }
+    )
+    private val bargeInCoordinator = SafeBargeInCoordinator()
+
+    private val activeTurnIdRef = AtomicLong(0L)
+    private val activeTurnStreamDone = AtomicBoolean(true)
+    private val activeTurnSpeakingCount = AtomicInteger(0)
+    private val nativeFallbackTurnId = AtomicLong(-1L)
+    private val routerSpeakingFlag = AtomicBoolean(false)
+    private val nativeSpeakingFlag = AtomicBoolean(false)
+    private val lastEmittedSpeaking = AtomicBoolean(false)
+
+    @Volatile
+    private var currentVoiceSettings: VoiceSettings = VoiceSettings()
+    @Volatile
     private var running = false
+    @Volatile
     private var liveSessionActive = false
+    @Volatile
     private var isMuted = false
+    @Volatile
     private var isPaused = false
+    @Volatile
     private var pausedBySystemInterruption = false
+    @Volatile
     private var networkAvailable = true
     private var networkCallbackRegistered = false
     private var activeSpeechLang = "en-IN"
@@ -51,6 +99,8 @@ class WakeWordService : Service() {
 
     private lateinit var wakeEngine: LocalPcmWakeWordEngine
     private lateinit var ttsManager: TextToSpeechManager
+    private lateinit var cloudTtsClient: CloudTtsClient
+    private lateinit var ttsRouter: TtsProviderRouter
     private lateinit var speechManager: SpeechRecognitionManager
     private lateinit var audioFocusController: AudioFocusController
     private lateinit var aiClient: AnkitaVoiceAiClient
@@ -84,6 +134,7 @@ class WakeWordService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         createNotificationChannel()
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         wakeEngine = LocalPcmWakeWordEngine(this, LocalPcmWakeWordEngine.PREFERRED_WAKE_PHRASE)
@@ -95,28 +146,44 @@ class WakeWordService : Service() {
             context = this,
             onToggleMute = { toggleMuteInternal() },
             onTogglePause = { togglePauseInternal() },
-            onStopSpeech = { interruptSpeechInternal() },
+            onStopSpeech = { interruptSpeechInternal(BargeInTrigger.USER_BUTTON) },
             onOpenApp = { openMainApp() },
             onEndConversation = { endLiveSessionAndStop() }
         )
-        ttsManager = TextToSpeechManager(this) { speaking ->
-            if (speaking) {
-                wakeEngine.setPaused(true)
-                VoiceSessionManager.markTtsStarted()
-                if (liveSessionActive) {
-                    syncLiveState(LiveVoiceState.SPEAKING, "Speaking...")
+        ttsManager = TextToSpeechManager(
+            context = this,
+            onSpeakingChanged = { speaking ->
+                nativeSpeakingFlag.set(speaking)
+                updateCombinedSpeakingState()
+            },
+            audioFocusController = audioFocusController,
+            onInitResult = { ok, err ->
+                val hiLabel = when {
+                    !ok -> "Unavailable (${err ?: "init failed"})"
+                    ttsManager.isHindiVoiceAvailable() -> "Available (hi-IN)"
+                    else -> "Missing pack (fallback en-IN)"
                 }
-            } else {
-                VoiceSessionManager.markTtsEnded(resumeStandby = running)
-                wakeEngine.setPaused(false)
-                if (liveSessionActive && !isPaused && !isMuted && !pausedBySystemInterruption && !AutomationControlState.isExecutionBlocked()) {
-                    syncLiveState(LiveVoiceState.LISTENING, "Listening...")
-                    scheduleNextListen(550L)
-                } else if (liveSessionActive && AutomationControlState.isEmergencyStopped()) {
-                    endLiveSessionAndStop()
+                _diagnostics.update { it.copy(hindiVoiceStatus = hiLabel) }
+            },
+            onTtsError = { message, _ ->
+                if (running) {
+                    _status.value = message
+                    _diagnostics.update { it.copy(fallbackReason = message) }
                 }
             }
-        }
+        )
+        cloudTtsClient = CloudTtsClient(this)
+        ttsRouter = TtsProviderRouter.createDefault(
+            context = this,
+            cloudTtsClient = cloudTtsClient,
+            nativeTtsManager = ttsManager,
+            onSpeakingChanged = { speaking ->
+                routerSpeakingFlag.set(speaking)
+                updateCombinedSpeakingState()
+            }
+        )
+        reloadVoiceSettings()
+
         speechManager = SpeechRecognitionManager(
             context = this,
             onReady = {
@@ -133,7 +200,15 @@ class WakeWordService : Service() {
                 _lastHeard.value = partial
                 val intent = LiveVoiceStateStore.classifyVoiceIntent(partial)
                 if (intent == VoiceControlIntent.STOP_SPEECH) {
-                    interruptSpeechInternal()
+                    val decision = bargeInCoordinator.evaluate(
+                        trigger = BargeInTrigger.PARTIAL_STOP_INTENT,
+                        bargeInMode = currentVoiceSettings.bargeInMode,
+                        hardwareAecAvailable = false,
+                        echoGuardActive = VoiceSessionManager.isMicSuppressedByEchoGuard()
+                    )
+                    if (decision.allowed) {
+                        interruptSpeechInternal(BargeInTrigger.PARTIAL_STOP_INTENT, alreadyApproved = true)
+                    }
                 }
             },
             onResult = { transcript ->
@@ -150,15 +225,16 @@ class WakeWordService : Service() {
                     _status.value = message
                     endLiveSessionAndStop()
                 } else if (liveSessionActive && !isMuted && !isPaused && !pausedBySystemInterruption && !AutomationControlState.isExecutionBlocked()) {
-                    // Gently continue turn-based listening after silence/no-match while session stays active.
-                    syncLiveState(LiveVoiceState.LISTENING, message)
-                    scheduleNextListen(950L)
+                    val action = loopController.onRecognitionError(message, fatalPermission = false)
+                    applyLoopAction(action)
                 } else if (liveSessionActive && AutomationControlState.isEmergencyStopped()) {
                     endLiveSessionAndStop()
                 } else {
                     VoiceSessionManager.setState(VoiceSessionState.ERROR, message)
                     _status.value = message
-                    wakeEngine.setPaused(false)
+                    if (!isAnyTtsSpeaking() && !isPaused && !AutomationControlState.isExecutionBlocked()) {
+                        wakeEngine.setPaused(false)
+                    }
                     updateNotification(message)
                 }
             },
@@ -200,7 +276,9 @@ class WakeWordService : Service() {
                     return START_NOT_STICKY
                 }
                 if (!ensureForegroundStarted()) return START_NOT_STICKY
-                activeSpeechLang = intent.getStringExtra(EXTRA_LANG) ?: "en-IN"
+                val settings = reloadVoiceSettings()
+                val requestedLang = intent.getStringExtra(EXTRA_LANG)
+                activeSpeechLang = resolveRecognitionLang(settings, requestedLang)
                 startLiveSessionInternal()
                 return START_NOT_STICKY
             }
@@ -212,8 +290,12 @@ class WakeWordService : Service() {
                 if (liveSessionActive) togglePauseInternal()
                 return START_NOT_STICKY
             }
+            ACTION_STOP_LISTENING -> {
+                stopListeningInternal()
+                return START_NOT_STICKY
+            }
             ACTION_INTERRUPT_SPEECH, ACTION_CANCEL_SPEECH -> {
-                interruptSpeechInternal()
+                interruptSpeechInternal(BargeInTrigger.USER_BUTTON)
                 return START_NOT_STICKY
             }
             ACTION_SHOW_OVERLAY -> {
@@ -250,10 +332,31 @@ class WakeWordService : Service() {
                 if (!ensureForegroundStarted()) return START_NOT_STICKY
                 running = true
                 _isRunning.value = true
-                ttsManager.stop()
-                val lang = intent.getStringExtra(EXTRA_LANG) ?: "en-IN"
-                activeSpeechLang = lang
-                speechManager.startSingleCommand(languageTag = lang, preferOffline = false)
+                cancelAutoListen()
+                cancelActiveSpeechAndAi()
+                val settings = reloadVoiceSettings()
+                val requestedLang = intent.getStringExtra(EXTRA_LANG)
+                activeSpeechLang = resolveRecognitionLang(settings, requestedLang)
+                val transition = loopController.resolveStartListeningAction(
+                    wasPaused = isPaused || pausedBySystemInterruption || LiveVoiceStateStore.snapshot.value.paused
+                )
+                if (!transition.allowSingleCommand) {
+                    isPaused = transition.nextPaused
+                    LiveVoiceStateStore.update { it.copy(paused = transition.nextPaused) }
+                    transition.fallbackAction?.let { applyLoopAction(it) }
+                    return START_NOT_STICKY
+                }
+                if (transition.resumedLiveSession) {
+                    pausedBySystemInterruption = false
+                    isPaused = false
+                    LiveVoiceStateStore.update { it.copy(paused = false) }
+                    _diagnostics.update { it.copy(autoSleeping = false) }
+                    if (transition.shouldRequestAudioFocus) {
+                        audioFocusController.requestSessionFocus()
+                    }
+                    syncLiveState(LiveVoiceState.LISTENING, "Listening...")
+                }
+                speechManager.startSingleCommand(languageTag = activeSpeechLang, preferOffline = false)
                 return START_NOT_STICKY
             }
         }
@@ -278,18 +381,21 @@ class WakeWordService : Service() {
 
         if (!running) {
             if (!ensureForegroundStarted()) return START_NOT_STICKY
+            reloadVoiceSettings()
             running = true
             _isRunning.value = true
             VoiceSessionManager.setState(VoiceSessionState.STANDBY)
             wakeEngine.start(
                 onDetected = { _ ->
-                    if (AutomationControlState.isExecutionBlocked()) {
+                    if (AutomationControlState.isExecutionBlocked() || isAnyTtsSpeaking() || VoiceSessionManager.isMicSuppressedByEchoGuard()) {
                         if (AutomationControlState.isEmergencyStopped()) {
                             mainHandler.post { endLiveSessionAndStop() }
                         }
                         return@start
                     }
-                    ttsManager.stop()
+                    cancelActiveSpeechAndAi()
+                    val settings = reloadVoiceSettings()
+                    activeSpeechLang = resolveRecognitionLang(settings, activeSpeechLang)
                     speechManager.startSingleCommand(languageTag = activeSpeechLang, preferOffline = false)
                 },
                 onStatus = { st ->
@@ -311,17 +417,29 @@ class WakeWordService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        running = false
+        liveSessionActive = false
+        activeTurnStreamDone.set(true)
+        nativeFallbackTurnId.set(-1L)
+        activeTurnIdRef.set(LiveVoiceStateStore.nextTurnId())
+        if (activeInstance === this) activeInstance = null
         cancelAutoListen()
         unregisterNetworkObserver()
-        aiClient.cancelActiveRequest()
+        // Stop accepting new AI/TTS work before tearing down dependent clients/executors.
         aiExecutor.shutdownNow()
+        ttsExecutor.shutdownNow()
+        aiClient.cancelActiveRequest()
+        ttsRouter.clearForRevoke()
+        aiClient.shutdown()
+        cloudTtsClient.shutdown()
         audioFocusController.release()
         overlayController.hide()
         wakeEngine.stop()
         speechManager.stopAndDestroy()
         ttsManager.shutdown()
-        running = false
-        liveSessionActive = false
+        routerSpeakingFlag.set(false)
+        nativeSpeakingFlag.set(false)
+        lastEmittedSpeaking.set(false)
         _isRunning.value = false
         _engineState.value = WakeEngineState.DISABLED
         _status.value = "Stopped"
@@ -330,7 +448,185 @@ class WakeWordService : Service() {
         super.onDestroy()
     }
 
+    private fun reloadVoiceSettings(): VoiceSettings {
+        val loaded = VoicePreferences.load(this)
+        currentVoiceSettings = loaded
+        voiceTurnPolicy.updateConfig(
+            voiceTurnPolicy.getConfig().copy(idleTimeoutMs = loaded.idleTimeoutMs)
+        )
+        ttsManager.setSpeechRate(loaded.speechRate)
+        ttsManager.setPitch(loaded.pitch)
+        ttsManager.setPreferredVoiceName(loaded.voiceName)
+        return loaded
+    }
+
+    private fun resolveRecognitionLang(settings: VoiceSettings, hintTag: String?): String =
+        VoicePreferencesStore.resolveEffectiveLanguageTag(settings.recognitionLanguage, hintTag)
+
+    private fun resolveUtteranceLang(text: String, settings: VoiceSettings): String {
+        val detected = VoiceSessionManager.detectLanguageTag(text)
+        return VoicePreferencesStore.resolveEffectiveLanguageTag(settings.recognitionLanguage, detected)
+    }
+
+    private fun isAnyTtsSpeaking(): Boolean =
+        routerSpeakingFlag.get() || nativeSpeakingFlag.get() || ttsManager.isSpeaking()
+
+    private fun updateCombinedSpeakingState() {
+        mainHandler.post {
+            val nowSpeaking = isAnyTtsSpeaking()
+            val prev = lastEmittedSpeaking.getAndSet(nowSpeaking)
+            if (nowSpeaking == prev) return@post
+
+            if (nowSpeaking) {
+                wakeEngine.setPaused(true)
+                speechManager.stopAndDestroy()
+                VoiceSessionManager.markTtsStarted()
+                if (liveSessionActive) {
+                    syncLiveState(LiveVoiceState.SPEAKING, "Speaking...")
+                }
+            } else {
+                VoiceSessionManager.markTtsEnded(resumeStandby = running)
+                if (!isPaused && !isMuted && !pausedBySystemInterruption && !AutomationControlState.isExecutionBlocked()) {
+                    wakeEngine.setPaused(false)
+                }
+                if (liveSessionActive && AutomationControlState.isEmergencyStopped()) {
+                    endLiveSessionAndStop()
+                } else {
+                    maybeCompleteTurnSpeech(activeTurnIdRef.get())
+                }
+            }
+        }
+    }
+
+    private fun cancelActiveSpeechAndAi(): Long {
+        val newTurnId = LiveVoiceStateStore.nextTurnId()
+        activeTurnIdRef.set(newTurnId)
+        activeTurnStreamDone.set(true)
+        nativeFallbackTurnId.set(-1L)
+        loopController.syncExternalTurnId(newTurnId)
+        aiClient.cancelActiveRequest()
+        ttsRouter.stop()
+        routerSpeakingFlag.set(false)
+        nativeSpeakingFlag.set(false)
+        lastEmittedSpeaking.set(false)
+        VoiceSessionManager.markTtsEnded(resumeStandby = running)
+        return newTurnId
+    }
+
+    private fun emergencyStopImmediate() {
+        cancelAutoListen()
+        liveSessionActive = false
+        running = false
+        isPaused = true
+        isMuted = false
+        pausedBySystemInterruption = false
+        val newTurn = LiveVoiceStateStore.nextTurnId()
+        activeTurnIdRef.set(newTurn)
+        activeTurnStreamDone.set(true)
+        nativeFallbackTurnId.set(-1L)
+        loopController.onEmergencyStop()
+        loopController.syncExternalTurnId(newTurn)
+
+        if (::aiClient.isInitialized) aiClient.cancelActiveRequest()
+        if (::ttsRouter.isInitialized) ttsRouter.cancelForEmergencyStop()
+        routerSpeakingFlag.set(false)
+        nativeSpeakingFlag.set(false)
+        lastEmittedSpeaking.set(false)
+        if (::wakeEngine.isInitialized) wakeEngine.stop()
+        if (::speechManager.isInitialized) speechManager.stopAndDestroy()
+        if (::overlayController.isInitialized) overlayController.hide()
+        if (::audioFocusController.isInitialized) audioFocusController.release()
+
+        _isRunning.value = false
+        _engineState.value = WakeEngineState.DISABLED
+        _status.value = "Blocked by Emergency Stop."
+        LiveVoiceStateStore.update {
+            it.copy(
+                state = LiveVoiceState.PAUSED,
+                sessionActive = false,
+                paused = true,
+                statusDetail = "Blocked by Emergency Stop."
+            )
+        }
+        mainHandler.post {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun pauseForPauseAllImmediate() {
+        cancelAutoListen()
+        isPaused = true
+        val newTurn = LiveVoiceStateStore.nextTurnId()
+        activeTurnIdRef.set(newTurn)
+        activeTurnStreamDone.set(true)
+        nativeFallbackTurnId.set(-1L)
+        loopController.onSetPaused(true)
+        loopController.syncExternalTurnId(newTurn)
+
+        if (::aiClient.isInitialized) aiClient.cancelActiveRequest()
+        if (::ttsRouter.isInitialized) ttsRouter.stop()
+        routerSpeakingFlag.set(false)
+        nativeSpeakingFlag.set(false)
+        lastEmittedSpeaking.set(false)
+        if (::wakeEngine.isInitialized) wakeEngine.setPaused(true)
+        if (::speechManager.isInitialized) speechManager.stopAndDestroy()
+        LiveVoiceStateStore.setAudioLevel(0f)
+        LiveVoiceStateStore.update { it.copy(paused = true) }
+        if (liveSessionActive) {
+            syncLiveState(LiveVoiceState.PAUSED, "All automation is paused by user.")
+        } else {
+            _status.value = "All automation is paused by user."
+        }
+    }
+
+    private fun revokeClearImmediate() {
+        cancelAutoListen()
+        liveSessionActive = false
+        running = false
+        isPaused = false
+        isMuted = false
+        pausedBySystemInterruption = false
+        val newTurn = LiveVoiceStateStore.nextTurnId()
+        activeTurnIdRef.set(newTurn)
+        activeTurnStreamDone.set(true)
+        nativeFallbackTurnId.set(-1L)
+        loopController.onRevoke()
+        loopController.syncExternalTurnId(newTurn)
+        bargeInCoordinator.reset()
+
+        if (::aiClient.isInitialized) aiClient.cancelActiveRequest()
+        if (::ttsRouter.isInitialized) ttsRouter.clearForRevoke()
+        routerSpeakingFlag.set(false)
+        nativeSpeakingFlag.set(false)
+        lastEmittedSpeaking.set(false)
+        if (::wakeEngine.isInitialized) wakeEngine.stop()
+        if (::speechManager.isInitialized) speechManager.stopAndDestroy()
+        if (::overlayController.isInitialized) overlayController.hide()
+        if (::audioFocusController.isInitialized) audioFocusController.release()
+
+        LiveVoiceStateStore.clearHistory()
+        LiveVoiceStateStore.resetSession()
+        VoiceSessionManager.clearForRevoke()
+        _lastHeard.value = ""
+        _lastReply.value = ""
+        _isRunning.value = false
+        _engineState.value = WakeEngineState.DISABLED
+        _status.value = "Connection revoked — voice buffers cleared"
+        mainHandler.post {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun startLiveSessionInternal() {
+        reloadVoiceSettings()
         if (liveSessionActive && !isPaused) {
             if (overlayController.canDrawOverlay()) overlayController.show()
             overlayController.render(LiveVoiceStateStore.snapshot.value)
@@ -343,6 +639,8 @@ class WakeWordService : Service() {
         isPaused = false
         pausedBySystemInterruption = false
         networkAvailable = isNetworkCurrentlyAvailable()
+        loopController.startSession()
+        bargeInCoordinator.reset()
 
         syncLiveState(LiveVoiceState.CONNECTING, "Starting background voice session...")
         registerNetworkObserver()
@@ -377,9 +675,10 @@ class WakeWordService : Service() {
         if (targetMuted) {
             isMuted = true
             speechManager.stopAndDestroy()
+            wakeEngine.setPaused(true)
             LiveVoiceStateStore.setAudioLevel(0f)
             LiveVoiceStateStore.update { it.copy(muted = true) }
-            syncLiveState(LiveVoiceState.MUTED, "Microphone muted")
+            applyLoopAction(loopController.onSetMuted(true))
         } else {
             val gate = AutomationControlState.checkExecutionAllowed("voice_unmute")
             if (!gate.ok) {
@@ -396,8 +695,7 @@ class WakeWordService : Service() {
             isMuted = false
             LiveVoiceStateStore.update { it.copy(muted = false) }
             if (!isPaused && !pausedBySystemInterruption) {
-                syncLiveState(LiveVoiceState.LISTENING, "Listening...")
-                scheduleNextListen(200L)
+                applyLoopAction(loopController.onSetMuted(false))
             }
         }
     }
@@ -408,13 +706,12 @@ class WakeWordService : Service() {
         cancelAutoListen()
         if (targetPaused) {
             isPaused = true
-            aiClient.cancelActiveRequest()
-            LiveVoiceStateStore.nextTurnId()
-            ttsManager.stop()
+            cancelActiveSpeechAndAi()
             speechManager.stopAndDestroy()
+            wakeEngine.setPaused(true)
             LiveVoiceStateStore.setAudioLevel(0f)
             LiveVoiceStateStore.update { it.copy(paused = true) }
-            syncLiveState(LiveVoiceState.PAUSED, "Conversation paused")
+            applyLoopAction(loopController.onSetPaused(true))
         } else {
             val gate = AutomationControlState.checkExecutionAllowed("voice_resume")
             if (!gate.ok) {
@@ -428,25 +725,34 @@ class WakeWordService : Service() {
                 }
                 return
             }
+            reloadVoiceSettings()
             isPaused = false
             LiveVoiceStateStore.update { it.copy(paused = false) }
             if (isMuted) {
                 syncLiveState(LiveVoiceState.MUTED, "Microphone muted")
             } else {
                 audioFocusController.requestSessionFocus()
-                syncLiveState(LiveVoiceState.LISTENING, "Resumed — listening...")
-                scheduleNextListen(250L)
+                applyLoopAction(loopController.onSetPaused(false))
             }
         }
     }
 
-    private fun interruptSpeechInternal() {
+    private fun interruptSpeechInternal(trigger: BargeInTrigger, alreadyApproved: Boolean = false) {
+        if (!alreadyApproved) {
+            val decision = bargeInCoordinator.evaluate(
+                trigger = trigger,
+                bargeInMode = currentVoiceSettings.bargeInMode,
+                hardwareAecAvailable = false,
+                echoGuardActive = VoiceSessionManager.isMicSuppressedByEchoGuard()
+            )
+            if (!decision.allowed) return
+        }
+
         cancelAutoListen()
-        aiClient.cancelActiveRequest()
-        LiveVoiceStateStore.nextTurnId()
-        ttsManager.stop()
+        val newTurn = cancelActiveSpeechAndAi()
         speechManager.stopAndDestroy()
         LiveVoiceStateStore.setAudioLevel(0f)
+
         if (AutomationControlState.isExecutionBlocked()) {
             val gate = AutomationControlState.checkExecutionAllowed("voice_interrupt")
             if (AutomationControlState.isEmergencyStopped()) {
@@ -457,9 +763,11 @@ class WakeWordService : Service() {
             }
             return
         }
+
+        val action = loopController.onBargeIn()
+        loopController.syncExternalTurnId(newTurn)
         if (liveSessionActive && !isPaused && !isMuted && !pausedBySystemInterruption) {
-            syncLiveState(LiveVoiceState.INTERRUPTED, "Stopped — listening")
-            scheduleNextListen(220L)
+            applyLoopAction(action)
         } else if (liveSessionActive) {
             syncLiveState(if (isPaused) LiveVoiceState.PAUSED else LiveVoiceState.MUTED)
         } else {
@@ -468,30 +776,56 @@ class WakeWordService : Service() {
         }
     }
 
+    /**
+     * Stops active listening and current speech WITHOUT scheduling another listen cycle.
+     * Used by the dashboard "Stop Listening" button (distinct from barge-in/interrupt).
+     */
+    private fun stopListeningInternal() {
+        cancelAutoListen()
+        cancelActiveSpeechAndAi()
+        if (::speechManager.isInitialized) speechManager.stopAndDestroy()
+        if (::wakeEngine.isInitialized) wakeEngine.setPaused(true)
+        LiveVoiceStateStore.setAudioLevel(0f)
+        if (liveSessionActive) {
+            isPaused = true
+            LiveVoiceStateStore.update { it.copy(paused = true) }
+            applyLoopAction(loopController.onSetPaused(true))
+            syncLiveState(LiveVoiceState.PAUSED, "Stopped listening — tap Start Listening or Resume")
+        } else {
+            VoiceSessionManager.setState(if (running) VoiceSessionState.STANDBY else VoiceSessionState.IDLE)
+            _status.value = "Stopped listening"
+        }
+    }
+
     private fun handleAudioInterruption(kind: AudioInterruptionKind) {
-        if (!liveSessionActive) return
+        if (!liveSessionActive && !isAnyTtsSpeaking()) return
         mainHandler.post {
             when (kind) {
                 AudioInterruptionKind.CALL_STARTED,
                 AudioInterruptionKind.FOCUS_LOST -> {
                     pausedBySystemInterruption = true
                     cancelAutoListen()
-                    aiClient.cancelActiveRequest()
-                    LiveVoiceStateStore.nextTurnId()
-                    ttsManager.stop()
+                    cancelActiveSpeechAndAi()
                     speechManager.stopAndDestroy()
-                    syncLiveState(LiveVoiceState.PAUSED, "Paused for call or other audio")
+                    wakeEngine.setPaused(true)
+                    if (liveSessionActive) {
+                        syncLiveState(LiveVoiceState.PAUSED, "Paused for call or other audio")
+                    }
                 }
                 AudioInterruptionKind.FOCUS_LOST_TRANSIENT,
                 AudioInterruptionKind.AUDIO_BECOMING_NOISY -> {
-                    if (ttsManager.isSpeaking()) ttsManager.stop()
+                    cancelActiveSpeechAndAi()
                     pausedBySystemInterruption = true
                     cancelAutoListen()
-                    syncLiveState(LiveVoiceState.PAUSED, "Paused due to audio interruption")
+                    speechManager.stopAndDestroy()
+                    wakeEngine.setPaused(true)
+                    if (liveSessionActive) {
+                        syncLiveState(LiveVoiceState.PAUSED, "Paused due to audio interruption")
+                    }
                 }
                 AudioInterruptionKind.FOCUS_DUCK -> {
-                    // Transient duck — stop speaking over navigation/alert audio briefly.
-                    if (ttsManager.isSpeaking()) ttsManager.stop()
+                    // Transient duck — stop speaking over navigation/alert audio cleanly.
+                    if (isAnyTtsSpeaking()) cancelActiveSpeechAndAi()
                 }
                 AudioInterruptionKind.CALL_ENDED,
                 AudioInterruptionKind.FOCUS_GAINED -> {
@@ -499,7 +833,7 @@ class WakeWordService : Service() {
                         if (AutomationControlState.isEmergencyStopped()) endLiveSessionAndStop()
                         return@post
                     }
-                    if (pausedBySystemInterruption && !isPaused && !isMuted) {
+                    if (pausedBySystemInterruption && !isPaused && !isMuted && liveSessionActive) {
                         pausedBySystemInterruption = false
                         syncLiveState(LiveVoiceState.LISTENING, "Audio focus restored — listening")
                         scheduleNextListen(450L)
@@ -510,7 +844,7 @@ class WakeWordService : Service() {
                     updateNotification("ANKITA AI is active (Headset)")
                 }
                 AudioInterruptionKind.HEADSET_DISCONNECTED -> {
-                    if (ttsManager.isSpeaking()) ttsManager.stop()
+                    if (isAnyTtsSpeaking()) cancelActiveSpeechAndAi()
                     _status.value = "Headset disconnected"
                 }
             }
@@ -548,7 +882,10 @@ class WakeWordService : Service() {
                 if (AutomationControlState.isExecutionBlocked()) {
                     endLiveSessionAndStop()
                 } else {
-                    ttsManager.speak("Okay, ending our voice session.", "en-IN")
+                    val settings = reloadVoiceSettings()
+                    val byeTurn = cancelActiveSpeechAndAi()
+                    activeTurnStreamDone.set(true)
+                    dispatchTurnSpeech(byeTurn, "Okay, ending our voice session.", "en-IN", settings, flushQueue = true)
                     mainHandler.postDelayed({ endLiveSessionAndStop() }, 900L)
                 }
                 return
@@ -562,7 +899,7 @@ class WakeWordService : Service() {
                 return
             }
             VoiceControlIntent.STOP_SPEECH -> {
-                interruptSpeechInternal()
+                interruptSpeechInternal(BargeInTrigger.PARTIAL_STOP_INTENT, alreadyApproved = true)
                 _lastReply.value = "Okay."
                 VoiceSessionManager.recordReply("Okay.")
                 return
@@ -570,7 +907,11 @@ class WakeWordService : Service() {
             VoiceControlIntent.NONE -> Unit
         }
 
-        // 1. Check instant local Android device commands first (torch, volume, open apps, back/home, alarms)
+        val settings = reloadVoiceSettings()
+        activeSpeechLang = resolveRecognitionLang(settings, activeSpeechLang)
+        voiceTurnPolicy.recordUserSpeech()
+
+        // 1. Instant local Android device commands first (torch, volume, open apps, back/home, alarms).
         val (localOk, localReply) = AndroidActionManager.executeSafeDeviceCommand(
             context = this,
             rawCommand = transcript,
@@ -585,24 +926,72 @@ class WakeWordService : Service() {
             _status.value = localReply
             updateNotification(localReply.take(80))
             if (!isMuted && !isPaused) {
-                ttsManager.speak(localReply, VoiceSessionManager.detectLanguageTag(localReply))
+                val localTurnId = LiveVoiceStateStore.nextTurnId()
+                activeTurnIdRef.set(localTurnId)
+                activeTurnStreamDone.set(true)
+                nativeFallbackTurnId.set(-1L)
+                loopController.syncExternalTurnId(localTurnId)
+                loopController.onFirstSentenceReady(localTurnId)
+                dispatchTurnSpeech(
+                    turnId = localTurnId,
+                    text = localReply,
+                    preferredLang = resolveUtteranceLang(localReply, settings),
+                    settings = settings,
+                    flushQueue = true
+                )
             }
             return
         }
 
-        // 2. Ask configured ANKITA AI backend (/api/chat — zero keys in APK, full multi-provider failover)
+        // 2. Ask ANKITA AI backend (/api/chat SSE — zero keys, full multi-provider failover,
+        //    sentence-based streaming into TtsProviderRouter with zero silent truncation).
         val turnId = LiveVoiceStateStore.nextTurnId()
+        activeTurnIdRef.set(turnId)
+        activeTurnStreamDone.set(false)
+        activeTurnSpeakingCount.set(0)
+        nativeFallbackTurnId.set(-1L)
+        loopController.onUserTranscript(transcript)
+        loopController.syncExternalTurnId(turnId)
         LiveVoiceStateStore.appendHistory("user", transcript)
         LiveVoiceStateStore.update { it.copy(turnId = turnId) }
         syncLiveState(LiveVoiceState.THINKING, "Thinking...")
 
         val historySnapshot = LiveVoiceStateStore.getHistorySnapshot()
+        var streamedAnySentence = false
+
         aiExecutor.execute {
             val reply = aiClient.ask(
                 userMessage = transcript,
                 history = historySnapshot,
-                isCancelled = { LiveVoiceStateStore.currentTurnId() != turnId }
+                isCancelled = {
+                    LiveVoiceStateStore.currentTurnId() != turnId ||
+                        !running ||
+                        AutomationControlState.isExecutionBlocked()
+                },
+                onSentence = onSentence@{ chunk ->
+                    if (LiveVoiceStateStore.currentTurnId() != turnId) return@onSentence
+                    if (!running || isPaused || isMuted || pausedBySystemInterruption) return@onSentence
+                    if (AutomationControlState.isExecutionBlocked()) return@onSentence
+
+                    streamedAnySentence = true
+                    val isFirst = chunk.index == 0
+                    if (isFirst) {
+                        mainHandler.post {
+                            if (LiveVoiceStateStore.currentTurnId() != turnId) return@post
+                            if (AutomationControlState.isExecutionBlocked()) return@post
+                            applyLoopAction(loopController.onFirstSentenceReady(turnId))
+                        }
+                    }
+                    dispatchTurnSpeech(
+                        turnId = turnId,
+                        text = chunk.text,
+                        preferredLang = resolveUtteranceLang(chunk.text, settings),
+                        settings = settings,
+                        flushQueue = isFirst
+                    )
+                }
             )
+
             mainHandler.post {
                 if (LiveVoiceStateStore.currentTurnId() != turnId) return@post
                 if (!running) return@post
@@ -611,7 +1000,9 @@ class WakeWordService : Service() {
                     return@post
                 }
 
+                activeTurnStreamDone.set(true)
                 if (reply.ok && reply.text.isNotBlank()) {
+                    voiceTurnPolicy.recordAssistantReply()
                     LiveVoiceStateStore.update {
                         it.copy(activeProvider = reply.providerName.ifBlank { it.activeProvider })
                     }
@@ -619,7 +1010,19 @@ class WakeWordService : Service() {
                     _lastReply.value = reply.text
                     VoiceSessionManager.recordReply(reply.text)
                     _status.value = reply.text
-                    ttsManager.speak(reply.text, VoiceSessionManager.detectLanguageTag(reply.text))
+
+                    if (!streamedAnySentence && !isPaused && !isMuted && !pausedBySystemInterruption) {
+                        applyLoopAction(loopController.onFirstSentenceReady(turnId))
+                        dispatchTurnSpeech(
+                            turnId = turnId,
+                            text = reply.text,
+                            preferredLang = resolveUtteranceLang(reply.text, settings),
+                            settings = settings,
+                            flushQueue = true
+                        )
+                    } else {
+                        maybeCompleteTurnSpeech(turnId)
+                    }
                 } else if (reply.text.isNotBlank()) {
                     _lastReply.value = reply.text
                     _status.value = reply.text
@@ -629,11 +1032,140 @@ class WakeWordService : Service() {
                         LiveVoiceState.ERROR
                     }
                     syncLiveState(nextState, reply.text, if (nextState == LiveVoiceState.ERROR) reply.text else null)
-                    if (liveSessionActive && !isPaused && !isMuted) {
-                        ttsManager.speak(reply.text, "en-IN")
+                    if (liveSessionActive && !isPaused && !isMuted && !pausedBySystemInterruption) {
+                        dispatchTurnSpeech(
+                            turnId = turnId,
+                            text = reply.text,
+                            preferredLang = resolveUtteranceLang(reply.text, settings),
+                            settings = settings,
+                            flushQueue = true
+                        )
+                    } else {
+                        maybeCompleteTurnSpeech(turnId)
                     }
+                } else {
+                    maybeCompleteTurnSpeech(turnId)
                 }
             }
+        }
+    }
+
+    private fun dispatchTurnSpeech(
+        turnId: Long,
+        text: String,
+        preferredLang: String?,
+        settings: VoiceSettings,
+        flushQueue: Boolean
+    ) {
+        if (text.isBlank()) return
+        if (!running || LiveVoiceStateStore.currentTurnId() != turnId || AutomationControlState.isExecutionBlocked()) return
+
+        activeTurnSpeakingCount.incrementAndGet()
+        try {
+            ttsExecutor.execute {
+                try {
+                    if (LiveVoiceStateStore.currentTurnId() != turnId) return@execute
+                    if (!running || AutomationControlState.isExecutionBlocked()) return@execute
+
+                    // Keep a consistent voice for the entire turn once cloud falls back to native TTS,
+                    // preventing MediaPlayer from overlapping queued Android TextToSpeech utterances.
+                    val effectiveSettings = if (nativeFallbackTurnId.get() == turnId) {
+                        settings.copy(ttsMode = VoiceTtsMode.LOCAL_ONLY)
+                    } else {
+                        settings
+                    }
+
+                    val result = ttsRouter.speakBlocking(
+                        TtsSpeakRequest(
+                            text = text,
+                            preferredLang = preferredLang,
+                            turnId = turnId,
+                            flushQueue = flushQueue,
+                            settings = effectiveSettings
+                        )
+                    )
+                    val inCooldown = ttsRouter.isCloudInQuotaCooldown()
+                    _diagnostics.update { current ->
+                        val providerLabel = when (result.backendUsed) {
+                            TtsBackendUsed.CLOUD -> "Cloud TTS"
+                            TtsBackendUsed.NATIVE -> "On-Device TTS"
+                            TtsBackendUsed.BLOCKED -> "Blocked by Safety"
+                            TtsBackendUsed.CANCELLED -> current.currentTtsProvider
+                            TtsBackendUsed.NONE -> "Idle"
+                        }
+                        current.copy(
+                            currentTtsProvider = providerLabel,
+                            fallbackReason = result.fallbackReason,
+                            inQuotaCooldown = inCooldown
+                        )
+                    }
+                    if (result.backendUsed == TtsBackendUsed.NATIVE &&
+                        result.errorKind != CloudTtsErrorKind.DISABLED_BY_POLICY
+                    ) {
+                        nativeFallbackTurnId.compareAndSet(-1L, turnId)
+                    }
+                } catch (_: Exception) {
+                    // Prevent shutdown races or unexpected TTS exceptions from escaping the worker thread.
+                } finally {
+                    activeTurnSpeakingCount.decrementAndGet()
+                    mainHandler.post { maybeCompleteTurnSpeech(turnId) }
+                }
+            }
+        } catch (_: Exception) {
+            activeTurnSpeakingCount.decrementAndGet()
+        }
+    }
+
+    private fun maybeCompleteTurnSpeech(turnId: Long) {
+        if (turnId <= 0L) return
+        if (activeTurnIdRef.get() != turnId || LiveVoiceStateStore.currentTurnId() != turnId) return
+        if (!activeTurnStreamDone.get()) return
+        if (activeTurnSpeakingCount.get() > 0) return
+        if (isAnyTtsSpeaking()) return
+        if (!liveSessionActive) return
+
+        val action = loopController.onTtsCompleted(turnId)
+        applyLoopAction(action)
+    }
+
+    private fun applyLoopAction(action: VoiceLoopAction) {
+        when (action) {
+            is VoiceLoopAction.ScheduleListen -> {
+                if (liveSessionActive && !isPaused && !isMuted && !pausedBySystemInterruption && !AutomationControlState.isExecutionBlocked()) {
+                    _diagnostics.update { it.copy(autoSleeping = false) }
+                    syncLiveState(LiveVoiceState.LISTENING, action.detail)
+                    scheduleNextListen(action.delayMs)
+                }
+            }
+            is VoiceLoopAction.EnterState -> {
+                if (liveSessionActive) syncLiveState(action.state, action.detail)
+            }
+            is VoiceLoopAction.AutoSleep -> {
+                cancelAutoListen()
+                isPaused = true
+                speechManager.stopAndDestroy()
+                wakeEngine.setPaused(true)
+                LiveVoiceStateStore.setAudioLevel(0f)
+                LiveVoiceStateStore.update { it.copy(paused = true) }
+                _diagnostics.update { it.copy(autoSleeping = true) }
+                syncLiveState(LiveVoiceState.PAUSED, action.reason)
+            }
+            is VoiceLoopAction.StopService -> {
+                syncLiveState(LiveVoiceState.ERROR, error = action.reason)
+                endLiveSessionAndStop()
+            }
+            is VoiceLoopAction.InterruptAndListen -> {
+                syncLiveState(LiveVoiceState.INTERRUPTED, action.reason)
+                scheduleNextListen(action.delayMs)
+            }
+            is VoiceLoopAction.StopAndClear -> {
+                cancelAutoListen()
+                aiClient.cancelActiveRequest()
+                if (action.clearBuffers) ttsRouter.clearForRevoke() else ttsRouter.stop()
+                speechManager.stopAndDestroy()
+                if (liveSessionActive) syncLiveState(LiveVoiceState.PAUSED, action.reason)
+            }
+            is VoiceLoopAction.Ignored -> Unit
         }
     }
 
@@ -653,8 +1185,12 @@ class WakeWordService : Service() {
                 endLiveSessionAndStop()
                 return@Runnable
             }
-            if (ttsManager.isSpeaking()) {
+            if (isAnyTtsSpeaking()) {
                 scheduleNextListen(350L)
+                return@Runnable
+            }
+            if (voiceTurnPolicy.shouldAutoSleepForIdle()) {
+                applyLoopAction(VoiceLoopAction.AutoSleep("Idle timeout reached — tap Resume to continue"))
                 return@Runnable
             }
             if (audioFocusController.isInCall()) {
@@ -665,7 +1201,7 @@ class WakeWordService : Service() {
             speechManager.startSingleCommand(languageTag = activeSpeechLang, preferOffline = false)
         }
         autoListenRunnable = runnable
-        mainHandler.postDelayed(runnable, delayMs)
+        mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(150L))
     }
 
     private fun cancelAutoListen() {
@@ -698,18 +1234,26 @@ class WakeWordService : Service() {
         isMuted = false
         isPaused = false
         pausedBySystemInterruption = false
+        activeTurnStreamDone.set(true)
+        nativeFallbackTurnId.set(-1L)
+        loopController.onEndSession()
+        bargeInCoordinator.reset()
+
         _isRunning.value = false
         _engineState.value = WakeEngineState.DISABLED
         _status.value = "Conversation ended"
 
         aiClient.cancelActiveRequest()
+        ttsRouter.stop()
+        routerSpeakingFlag.set(false)
+        nativeSpeakingFlag.set(false)
+        lastEmittedSpeaking.set(false)
         LiveVoiceStateStore.resetSession()
         unregisterNetworkObserver()
         audioFocusController.release()
         overlayController.hide()
         wakeEngine.stop()
         speechManager.stopAndDestroy()
-        ttsManager.stop()
         VoiceSessionManager.setState(VoiceSessionState.IDLE)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -844,6 +1388,7 @@ class WakeWordService : Service() {
         const val ACTION_START_LIVE_SESSION = "com.ankita.companion.action.START_LIVE_SESSION"
         const val ACTION_TOGGLE_MUTE = "com.ankita.companion.action.TOGGLE_MUTE"
         const val ACTION_TOGGLE_PAUSE = "com.ankita.companion.action.TOGGLE_PAUSE"
+        const val ACTION_STOP_LISTENING = "com.ankita.companion.action.STOP_LISTENING"
         const val ACTION_INTERRUPT_SPEECH = "com.ankita.companion.action.INTERRUPT_SPEECH"
         const val ACTION_CANCEL_SPEECH = "com.ankita.companion.action.CANCEL_SPEECH"
         const val ACTION_SHOW_OVERLAY = "com.ankita.companion.action.SHOW_OVERLAY"
@@ -851,6 +1396,9 @@ class WakeWordService : Service() {
         const val ACTION_LISTEN_COMMAND = "com.ankita.companion.action.LISTEN_COMMAND"
         const val EXTRA_WAKE_COMMAND = "com.ankita.companion.extra.WAKE_COMMAND"
         const val EXTRA_LANG = "com.ankita.companion.extra.LANG"
+
+        @Volatile
+        private var activeInstance: WakeWordService? = null
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -869,6 +1417,19 @@ class WakeWordService : Service() {
 
         private val _lastReply = MutableStateFlow("")
         val lastReply: StateFlow<String> = _lastReply.asStateFlow()
+
+        private val _diagnostics = MutableStateFlow(VoiceRuntimeDiagnostics())
+        val diagnostics: StateFlow<VoiceRuntimeDiagnostics> = _diagnostics.asStateFlow()
+
+        fun applyVoiceSettingsNow() {
+            activeInstance?.reloadVoiceSettings()
+        }
+
+        fun clearVoiceHistory() {
+            VoiceDashboardHelper.clearInMemoryVoiceHistory()
+            _lastHeard.value = ""
+            _lastReply.value = ""
+        }
 
         fun start(context: Context): Boolean = dispatchForegroundAction(context, null)
 
@@ -890,6 +1451,7 @@ class WakeWordService : Service() {
 
         fun toggleMute(context: Context) = sendSimpleAction(context, ACTION_TOGGLE_MUTE)
         fun togglePause(context: Context) = sendSimpleAction(context, ACTION_TOGGLE_PAUSE)
+        fun stopListening(context: Context) = sendSimpleAction(context, ACTION_STOP_LISTENING)
         fun cancelSpeech(context: Context) = sendSimpleAction(context, ACTION_INTERRUPT_SPEECH)
         fun showOverlay(context: Context) {
             if (AutomationControlState.isEmergencyStopped()) {
@@ -900,6 +1462,49 @@ class WakeWordService : Service() {
         }
         fun hideOverlay(context: Context) = sendSimpleAction(context, ACTION_HIDE_OVERLAY)
         fun stop(context: Context) = sendSimpleAction(context, ACTION_END_SESSION)
+
+        /**
+         * Synchronously halts active AI/Cloud/Native TTS and wipes audio buffers
+         * immediately when Emergency Stop is triggered.
+         */
+        fun forceStopForEmergencyStop(context: Context) {
+            activeInstance?.emergencyStopImmediate()
+            if (_isRunning.value) {
+                sendSimpleAction(context, ACTION_END_SESSION)
+            }
+        }
+
+        /**
+         * Synchronously stops active speech and pauses microphone capture when Pause All activates.
+         */
+        fun forcePauseForPauseAll(context: Context) {
+            activeInstance?.pauseForPauseAllImmediate()
+            if (_isRunning.value) {
+                sendSimpleAction(context, ACTION_INTERRUPT_SPEECH)
+            }
+        }
+
+        /**
+         * Synchronously cancels Cloud/Native TTS, zero-fills audio buffers, resets quota cooldown,
+         * and clears conversation/transcript state during Revoke & Clear Local Data.
+         */
+        fun clearVoiceBuffersForRevoke(context: Context) {
+            val instance = activeInstance
+            if (instance != null) {
+                instance.revokeClearImmediate()
+            } else {
+                LiveVoiceStateStore.clearHistory()
+                LiveVoiceStateStore.resetSession()
+                VoiceSessionManager.clearForRevoke()
+                _lastHeard.value = ""
+                _lastReply.value = ""
+                _status.value = "Connection revoked — voice buffers cleared"
+            }
+            _diagnostics.update { VoiceRuntimeDiagnostics() }
+            if (_isRunning.value) {
+                sendSimpleAction(context, ACTION_END_SESSION)
+            }
+        }
 
         private fun dispatchForegroundAction(context: Context, action: String?, lang: String? = null): Boolean {
             val gate = AutomationControlState.checkExecutionAllowed(action ?: "wake_standby")

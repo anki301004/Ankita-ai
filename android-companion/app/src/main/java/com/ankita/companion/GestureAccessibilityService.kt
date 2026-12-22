@@ -63,8 +63,10 @@ class GestureAccessibilityService : AccessibilityService() {
         _isConnected.value = true
         val (w, h) = getScreenSizePx()
         _screenSizePx.value = Pair(w, h)
-        LocalBridgeServer.start(this)
-        Log.i(TAG, "GestureAccessibilityService connected. Screen: ${w}x${h}px")
+        if (RemoteBridgeSettings.isEnabled(this)) {
+            LocalBridgeServer.start(this)
+        }
+        Log.i(TAG, "GestureAccessibilityService connected. Screen: ${w}x${h}px (remoteBridge=${RemoteBridgeSettings.isEnabled(this)})")
         emitLog("Service connected (${w}×${h}px)")
     }
 

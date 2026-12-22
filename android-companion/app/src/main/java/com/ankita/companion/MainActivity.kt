@@ -220,6 +220,8 @@ private fun GestureCompanionScreen() {
     }
     var bridgePairCode by remember { mutableStateOf(storedCreds.pairCode) }
     var pairingError by remember { mutableStateOf<String?>(null) }
+    var pairingNotice by remember { mutableStateOf<String?>(null) }
+    var remoteBridgeEnabled by remember(context) { mutableStateOf(RemoteBridgeSettings.isEnabled(context)) }
     var quickActionText by remember { mutableStateOf("") }
     var isResumed by remember { mutableStateOf(true) }
     var localBridgeRunning by remember { mutableStateOf(LocalBridgeServer.isRunning()) }
@@ -256,7 +258,12 @@ private fun GestureCompanionScreen() {
                     localBridgeRunning = LocalBridgeServer.isRunning()
                     localBrowserConnected = LocalBridgeServer.isBrowserConnected()
                     ActionConfirmationManager.pruneExpired()
-                    bridgeClient.ensureConnectedIfConfigured()
+                    remoteBridgeEnabled = RemoteBridgeSettings.isEnabled(context)
+                    if (remoteBridgeEnabled) {
+                        bridgeClient.ensureConnectedIfConfigured()
+                    } else {
+                        bridgeClient.stop(silent = true)
+                    }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     isResumed = false
@@ -291,17 +298,22 @@ private fun GestureCompanionScreen() {
         bridgeClient.revoke()
         ActionConfirmationManager.cancelAll("Cancelled on connection revoke")
         val revokeResult = SecureDeviceStore.revokeAndClear(context)
+        val chatCleared = ChatHistoryStore.clearAll(context)
         AutomationHistoryManager.clear()
         GestureAccessibilityService.clearLogs()
         AutomationControlState.resetForRevoke()
-        if (revokeResult.ok) {
+        if (revokeResult.ok && chatCleared) {
             storedCreds = PairingCredentialUtils.emptyRevokedState(SecureDeviceStore.getEncryptionStatus())
             pairingError = null
+            pairingNotice = null
             bridgeUrl = "https://"
             bridgePairCode = ""
             GestureAccessibilityService.emitLog("⚠ Connection revoked and local data cleared")
         } else {
-            val message = revokeResult.errorMessage ?: "Partial revoke failure — retry required."
+            val message = when {
+                !revokeResult.ok -> revokeResult.errorMessage ?: "Partial revoke failure — retry required."
+                else -> "Chat history could not be cleared — retry required."
+            }
             storedCreds = storedCreds.copy(
                 encryptedAtRest = false,
                 encryptionStatus = message
@@ -391,13 +403,13 @@ private fun GestureCompanionScreen() {
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(
-                            text = "ANKITA Companion",
+                            text = "ANKITA AI",
                             fontSize = 24.sp,
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary
                         )
                         Text(
-                            text = "Secure Android AI Agent · Accessibility, Voice Overlay & Device Control",
+                            text = "Unified Android AI Assistant · Chat, Live Voice & Device Control",
                             fontSize = 13.sp,
                             color = TextSecondary
                         )
@@ -529,7 +541,7 @@ private fun GestureCompanionScreen() {
                             )
                             if (isSettingEnabled && !isConnected) {
                                 Text(
-                                    text = "Fix: In Accessibility Settings, toggle Ankita Gesture Control OFF and back ON. On MIUI / HyperOS, set Battery Saver to No restrictions.",
+                                    text = "Fix: In Accessibility Settings, toggle ANKITA AI Device Control OFF and back ON. On MIUI / HyperOS, set Battery Saver to No restrictions.",
                                     fontSize = 11.sp,
                                     color = WarnAmber,
                                     modifier = Modifier.padding(top = 4.dp)
@@ -1022,6 +1034,13 @@ private fun GestureCompanionScreen() {
                         color = Color(0xFFF87171)
                     )
                 }
+                pairingNotice?.let { note ->
+                    Text(
+                        text = note,
+                        fontSize = 11.sp,
+                        color = CyanAccent
+                    )
+                }
                 ConnectionDiagnosticsPanel(
                     diagnostics = bridgeDiagnostics,
                     storedPairCode = bridgePairCode,
@@ -1040,11 +1059,20 @@ private fun GestureCompanionScreen() {
                                 val saveResult = SecureDeviceStore.savePairing(context, bridgeUrl, bridgePairCode)
                                 if (saveResult.ok) {
                                     pairingError = null
+                                    pairingNotice = null
                                     storedCreds = saveResult.credentials
                                     bridgeUrl = saveResult.credentials.bridgeUrl.ifBlank { "https://" }
                                     bridgePairCode = saveResult.credentials.pairCode
-                                    bridgeClient.start(bridgeUrl, bridgePairCode)
+                                    val bridgeEnabled = RemoteBridgeSettings.isEnabled(context)
+                                    remoteBridgeEnabled = bridgeEnabled
+                                    if (bridgeEnabled) {
+                                        bridgeClient.start(bridgeUrl, bridgePairCode)
+                                    } else {
+                                        bridgeClient.stop(silent = true)
+                                        pairingNotice = "Server URL saved. Remote browser-to-tablet bridge is optional and disabled by default."
+                                    }
                                 } else {
+                                    pairingNotice = null
                                     pairingError = saveResult.errorMessage ?: "Could not save pairing credentials."
                                 }
                             }
@@ -1064,8 +1092,18 @@ private fun GestureCompanionScreen() {
                         )
                     }
                     OutlinedButton(
-                        onClick = { bridgeClient.reconnectNow() },
-                        enabled = !controlState.emergencyStopped && bridgePairCode.length >= 4,
+                        onClick = {
+                            val bridgeEnabled = RemoteBridgeSettings.isEnabled(context)
+                            remoteBridgeEnabled = bridgeEnabled
+                            if (bridgeEnabled) {
+                                pairingNotice = null
+                                bridgeClient.reconnectNow()
+                            } else {
+                                bridgeClient.stop(silent = true)
+                                pairingNotice = "Remote browser-to-tablet bridge is disabled by default."
+                            }
+                        },
+                        enabled = !controlState.emergencyStopped && bridgePairCode.length >= 4 && remoteBridgeEnabled,
                         border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.55f)),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.weight(1f)

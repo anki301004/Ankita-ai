@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Ankita Gesture Companion</string>
-    <string name="accessibility_service_label">Ankita Gesture Control</string>
-    <string name="accessibility_service_description">Performs user-authorized tap, swipe, and scroll gestures when explicitly triggered from Ankita Gesture Companion. Does not collect passwords or transmit screen content.</string>
+    <string name="app_name">ANKITA AI</string>
+    <string name="accessibility_service_label">ANKITA AI Device Control</string>
+    <string name="accessibility_service_description">Performs user-authorized tap, swipe, and scroll gestures when explicitly triggered from ANKITA AI. Does not collect passwords or transmit screen content.</string>
 </resources>

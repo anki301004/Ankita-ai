@@ -98,12 +98,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ankita.companion.ui.AnkitaApiClientHolder
 import com.ankita.companion.ui.AnkitaColors
 import com.ankita.companion.ui.AnkitaDestination
+import com.ankita.companion.ui.AnkitaHealthStatePolicy
 import com.ankita.companion.ui.AnkitaLayoutPolicy
 import com.ankita.companion.ui.AnkitaNavigationState
 import com.ankita.companion.ui.AnkitaOrb
 import com.ankita.companion.ui.AnkitaOrbState
 import com.ankita.companion.ui.AnkitaShellStatus
 import com.ankita.companion.ui.AnkitaTheme
+import com.ankita.companion.ui.BackendHealthUiState
 import com.ankita.companion.ui.ControlSection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -261,12 +263,66 @@ private fun GestureCompanionScreen() {
     var localBrowserConnected by remember { mutableStateOf(LocalBridgeServer.isBrowserConnected()) }
     val activity = context as? ComponentActivity
 
-    val shellStatus = remember(storedCreds.bridgeUrl, remoteBridgeEnabled, savedSessionCount) {
-        AnkitaShellStatus(
-            activeProviderName = null,
-            backendOnline = apiClient.resolveBaseUrl() != null,
+    var shellStatus by remember {
+        mutableStateOf(
+            AnkitaShellStatus(
+                remoteBridgeEnabled = remoteBridgeEnabled,
+                savedSessionCount = savedSessionCount,
+                healthState = BackendHealthUiState.NOT_CONFIGURED
+            )
+        )
+    }
+
+    LaunchedEffect(remoteBridgeEnabled, savedSessionCount) {
+        shellStatus = shellStatus.copy(
             remoteBridgeEnabled = remoteBridgeEnabled,
             savedSessionCount = savedSessionCount
+        )
+    }
+
+    // Resolve backend URL and run live GET /api/health probe strictly off the main thread.
+    LaunchedEffect(isResumed, storedCreds.bridgeUrl, controlState.emergencyStopped) {
+        if (!isResumed) return@LaunchedEffect
+        val resolvedBaseUrl = withContext(Dispatchers.IO) {
+            apiClient.resolveBaseUrl()
+        }
+        if (resolvedBaseUrl.isNullOrBlank()) {
+            shellStatus = AnkitaHealthStatePolicy.applyHealthToShell(
+                current = shellStatus,
+                configuredBaseUrl = null,
+                checking = false,
+                health = null
+            )
+            return@LaunchedEffect
+        }
+        if (controlState.emergencyStopped) {
+            // Respect Emergency Stop: avoid outbound health probes while halted.
+            shellStatus = AnkitaHealthStatePolicy.applyHealthToShell(
+                current = shellStatus,
+                configuredBaseUrl = resolvedBaseUrl,
+                checking = false,
+                health = null
+            )
+            return@LaunchedEffect
+        }
+        shellStatus = AnkitaHealthStatePolicy.applyHealthToShell(
+            current = shellStatus,
+            configuredBaseUrl = resolvedBaseUrl,
+            checking = true,
+            health = null
+        )
+        val health = withContext(Dispatchers.IO) {
+            try {
+                apiClient.fetchHealth()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        shellStatus = AnkitaHealthStatePolicy.applyHealthToShell(
+            current = shellStatus,
+            configuredBaseUrl = resolvedBaseUrl,
+            checking = false,
+            health = health
         )
     }
 
@@ -612,6 +668,12 @@ private fun GestureCompanionScreen() {
                                         text = buildString {
                                             append("HTTPS backend: ")
                                             append(configuredServerHost ?: "Not configured")
+                                            if (configuredServerHost != null) {
+                                                append(" (${shellStatus.healthState.label})")
+                                            }
+                                            shellStatus.activeProviderName?.takeIf { it.isNotBlank() }?.let {
+                                                append(" · Provider: $it")
+                                            }
                                             append(" · Saved chats: ${shellStatus.savedSessionCount}")
                                             append(" · Remote bridge: ")
                                             append(if (shellStatus.remoteBridgeEnabled) "Enabled (opt-in)" else "Off (default)")

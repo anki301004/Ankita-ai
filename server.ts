@@ -3940,7 +3940,7 @@ app.post("/api/providers/reorder", requireProviderAdmin, (req, res) => {
   res.json({ ok: true, snapshot: apiManager.getStatusSnapshot() });
 });
 
-app.patch("/api/providers/:id", requireProviderAdmin, (req, res) => {
+const handleUpdateProvider: express.RequestHandler = (req, res) => {
   const id = String(req.params.id || "").trim();
   const body = (req.body ?? {}) as {
     name?: string;
@@ -3960,7 +3960,11 @@ app.patch("/api/providers/:id", requireProviderAdmin, (req, res) => {
     return;
   }
   res.json({ ok: true, provider: result.provider, snapshot: apiManager.getStatusSnapshot() });
-});
+};
+
+app.patch("/api/providers/:id", requireProviderAdmin, handleUpdateProvider);
+// Safe POST alias for Android HttpURLConnection clients that reject PATCH.
+app.post("/api/providers/:id", requireProviderAdmin, handleUpdateProvider);
 
 app.post("/api/providers", requireProviderAdmin, (req, res) => {
   const body = (req.body ?? {}) as {
@@ -4016,7 +4020,7 @@ app.post("/api/providers/:id/keys", requireProviderAdmin, (req, res) => {
   res.status(201).json({ ok: true, key: result.key, provider: result.provider, snapshot: apiManager.getStatusSnapshot() });
 });
 
-app.patch("/api/providers/:id/keys/:keyId", requireProviderAdmin, (req, res) => {
+const handleUpdateProviderKey: express.RequestHandler = (req, res) => {
   const id = String(req.params.id || "").trim();
   const keyId = String(req.params.keyId || "").trim();
   const body = (req.body ?? {}) as { label?: string; enabled?: boolean; apiKey?: string };
@@ -4026,7 +4030,11 @@ app.patch("/api/providers/:id/keys/:keyId", requireProviderAdmin, (req, res) => 
     return;
   }
   res.json({ ok: true, provider: result.provider, snapshot: apiManager.getStatusSnapshot() });
-});
+};
+
+app.patch("/api/providers/:id/keys/:keyId", requireProviderAdmin, handleUpdateProviderKey);
+// Safe POST alias for Android HttpURLConnection clients that reject PATCH.
+app.post("/api/providers/:id/keys/:keyId", requireProviderAdmin, handleUpdateProviderKey);
 
 app.delete("/api/providers/:id/keys/:keyId", requireProviderAdmin, (req, res) => {
   const id = String(req.params.id || "").trim();

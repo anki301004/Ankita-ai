@@ -3,6 +3,7 @@ package com.ankita.companion.ui
 import android.content.Context
 import com.ankita.companion.AnkitaApiClient
 import com.ankita.companion.AutomationControlSnapshot
+import com.ankita.companion.ServerHealthStatus
 
 /**
  * Primary top-level destinations for the unified ANKITA AI Jetpack Compose shell.
@@ -107,13 +108,58 @@ data class AnkitaNavigationState(
 }
 
 /**
+ * Live backend connectivity state derived from an off-main-thread [AnkitaApiClient.fetchHealth] probe.
+ */
+enum class BackendHealthUiState(val label: String) {
+    NOT_CONFIGURED("Not configured"),
+    CHECKING("Checking..."),
+    ONLINE("Online"),
+    OFFLINE("Offline")
+}
+
+/**
+ * Pure-JVM state transition helper for [AnkitaShellStatus] health probes.
+ */
+object AnkitaHealthStatePolicy {
+    fun resolve(
+        configuredBaseUrl: String?,
+        checking: Boolean,
+        health: ServerHealthStatus?
+    ): BackendHealthUiState = when {
+        configuredBaseUrl.isNullOrBlank() -> BackendHealthUiState.NOT_CONFIGURED
+        checking && health == null -> BackendHealthUiState.CHECKING
+        health?.ok == true -> BackendHealthUiState.ONLINE
+        else -> BackendHealthUiState.OFFLINE
+    }
+
+    fun applyHealthToShell(
+        current: AnkitaShellStatus,
+        configuredBaseUrl: String?,
+        checking: Boolean,
+        health: ServerHealthStatus?
+    ): AnkitaShellStatus {
+        val nextState = resolve(configuredBaseUrl, checking, health)
+        return current.copy(
+            backendOnline = nextState == BackendHealthUiState.ONLINE,
+            healthState = nextState,
+            activeProviderName = if (nextState == BackendHealthUiState.ONLINE) {
+                health?.activeProviderName?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        )
+    }
+}
+
+/**
  * Lightweight UI summary shown in the global shell header.
  */
 data class AnkitaShellStatus(
     val activeProviderName: String? = null,
     val backendOnline: Boolean = false,
     val remoteBridgeEnabled: Boolean = false,
-    val savedSessionCount: Int = 0
+    val savedSessionCount: Int = 0,
+    val healthState: BackendHealthUiState = BackendHealthUiState.NOT_CONFIGURED
 )
 
 /**

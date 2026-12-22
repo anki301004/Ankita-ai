@@ -100,6 +100,12 @@ data class ChatStreamResult(
 )
 
 sealed class ChatStreamEvent {
+    data class ProviderSelected(
+        val providerId: String,
+        val providerName: String,
+        val model: String,
+        val attempt: Int
+    ) : ChatStreamEvent()
     data class Delta(val text: String) : ChatStreamEvent()
     data class Sources(val sources: List<ResearchSource>) : ChatStreamEvent()
     data class Done(val providerName: String, val model: String) : ChatStreamEvent()
@@ -571,6 +577,22 @@ object AnkitaApiParser {
         val raw = line.removePrefix("data:").trim()
         if (raw.isEmpty() || raw == "[DONE]") return null
         return when (CloudTtsProtocol.extractJsonStringField(raw, "type")) {
+            "provider" -> {
+                val id = CloudTtsProtocol.extractJsonStringField(raw, "providerId").orEmpty()
+                val name = CloudTtsProtocol.extractJsonStringField(raw, "providerName").orEmpty()
+                val model = CloudTtsProtocol.extractJsonStringField(raw, "model").orEmpty()
+                val rawAttempt = extractIntField(raw, "attempt") ?: 1
+                if (id.isNotBlank() || name.isNotBlank() || model.isNotBlank()) {
+                    ChatStreamEvent.ProviderSelected(
+                        providerId = id,
+                        providerName = name,
+                        model = model,
+                        attempt = if (rawAttempt >= 1) rawAttempt else 1
+                    )
+                } else {
+                    null
+                }
+            }
             "delta" -> {
                 val delta = CloudTtsProtocol.extractJsonStringField(raw, "text").orEmpty()
                 if (delta.isNotEmpty()) ChatStreamEvent.Delta(delta) else null
@@ -1134,7 +1156,7 @@ class AnkitaApiClient(context: Context) {
     fun updateProvider(providerId: String, request: ProviderUpdateRequest): ProviderMutationResult {
         val safeId = AnkitaApiPolicy.encodePathSegment(providerId)
             ?: return ProviderMutationResult(ok = false, error = "Invalid provider ID.")
-        return executeAdminMutation("provider_update", "PATCH", "/api/providers/$safeId", AnkitaApiParser.buildProviderUpdateJson(request))
+        return executeAdminMutation("provider_update", "POST", "/api/providers/$safeId", AnkitaApiParser.buildProviderUpdateJson(request))
     }
 
     fun addProvider(request: AddProviderRequest): ProviderMutationResult {
@@ -1169,7 +1191,7 @@ class AnkitaApiClient(context: Context) {
             ?: return ProviderMutationResult(ok = false, error = "Invalid key ID.")
         return executeAdminMutation(
             "provider_key_update",
-            "PATCH",
+            "POST",
             "/api/providers/$safeId/keys/$safeKeyId",
             AnkitaApiParser.buildUpdateProviderKeyJson(label, enabled, apiKey)
         )
@@ -1291,7 +1313,8 @@ class AnkitaApiClient(context: Context) {
         isCancelled: () -> Boolean = { false },
         onDelta: (String) -> Unit = {},
         onSentence: ((SentenceChunk) -> Unit)? = null,
-        onSources: (List<ResearchSource>) -> Unit = {}
+        onSources: (List<ResearchSource>) -> Unit = {},
+        onProviderSelected: (ChatStreamEvent.ProviderSelected) -> Unit = {}
     ): ChatStreamResult {
         if (shuttingDown.get()) {
             return ChatStreamResult(ok = false, fullText = "", errorMessage = "API client is shutting down.")
@@ -1383,6 +1406,11 @@ class AnkitaApiClient(context: Context) {
                 while (!aborted()) {
                     val line = reader.readLine() ?: break
                     when (val evt = AnkitaApiParser.parseChatSseLine(line)) {
+                        is ChatStreamEvent.ProviderSelected -> {
+                            providerName = evt.providerName
+                            modelName = evt.model
+                            onProviderSelected(evt)
+                        }
                         is ChatStreamEvent.Delta -> {
                             fullText.append(evt.text)
                             onDelta(evt.text)
@@ -1395,8 +1423,8 @@ class AnkitaApiClient(context: Context) {
                             onSources(collectedSources.values.toList())
                         }
                         is ChatStreamEvent.Done -> {
-                            providerName = evt.providerName
-                            modelName = evt.model
+                            if (evt.providerName.isNotBlank()) providerName = evt.providerName
+                            if (evt.model.isNotBlank()) modelName = evt.model
                         }
                         is ChatStreamEvent.Error -> {
                             streamError = evt.message

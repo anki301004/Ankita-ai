@@ -6,7 +6,10 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.ProtocolException
+import java.net.URI
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -28,7 +31,8 @@ data class ServerHealthStatus(
 
 data class ResearchSource(
     val title: String,
-    val url: String
+    val url: String,
+    val snippet: String = ""
 )
 
 data class ResearchResult(
@@ -90,15 +94,122 @@ data class ChatStreamResult(
     val fullText: String,
     val providerName: String = "",
     val model: String = "",
+    val sources: List<ResearchSource> = emptyList(),
     val errorCode: AutomationErrorCode = if (ok) AutomationErrorCode.NONE else AutomationErrorCode.ACTION_REJECTED,
     val errorMessage: String? = null
 )
 
 sealed class ChatStreamEvent {
     data class Delta(val text: String) : ChatStreamEvent()
+    data class Sources(val sources: List<ResearchSource>) : ChatStreamEvent()
     data class Done(val providerName: String, val model: String) : ChatStreamEvent()
     data class Error(val message: String) : ChatStreamEvent()
 }
+
+data class ProviderPolicyRequest(
+    val freeOnly: Boolean = true,
+    val password: String = "",
+    val confirmDisableFreeOnly: Boolean = false,
+    val reason: String? = null
+)
+
+data class ProviderUpdateRequest(
+    val name: String? = null,
+    val endpoint: String? = null,
+    val enabled: Boolean? = null,
+    val priority: Int? = null,
+    val model: String? = null,
+    val models: List<String>? = null,
+    val costClassification: String? = null,
+    val freeAllowanceNote: String? = null,
+    val runtimeApiKey: String? = null,
+    val runtimeAccountId: String? = null
+)
+
+data class AddProviderRequest(
+    val id: String? = null,
+    val templateId: String? = null,
+    val name: String,
+    val endpoint: String? = null,
+    val model: String,
+    val models: List<String>? = null,
+    val apiKey: String? = null,
+    val accountId: String? = null,
+    val priority: Int? = null,
+    val enabled: Boolean? = null,
+    val costClassification: String? = null,
+    val freeConfirmed: Boolean = false,
+    val freeAllowanceNote: String? = null
+)
+
+data class ProviderMutationResult(
+    val ok: Boolean,
+    val snapshot: ProvidersStatusSnapshot? = null,
+    val error: String? = null
+)
+
+data class ProviderTestResult(
+    val ok: Boolean,
+    val latencyMs: Int? = null,
+    val message: String = "",
+    val status: String = "",
+    val model: String = "",
+    val snapshot: ProvidersStatusSnapshot? = null,
+    val error: String? = null
+)
+
+data class OpenRouterVerifyResult(
+    val ok: Boolean,
+    val verifiedModels: List<String> = emptyList(),
+    val blockedCount: Int = 0,
+    val snapshot: ProvidersStatusSnapshot? = null,
+    val error: String? = null
+)
+
+data class WikiSummaryResult(
+    val ok: Boolean,
+    val title: String = "",
+    val description: String = "",
+    val extract: String = "",
+    val lang: String = "en",
+    val url: String? = null,
+    val error: String? = null
+)
+
+data class DictionaryDefinition(
+    val definition: String,
+    val example: String = ""
+)
+
+data class DictionaryMeaning(
+    val partOfSpeech: String,
+    val definitions: List<DictionaryDefinition> = emptyList(),
+    val synonyms: List<String> = emptyList()
+)
+
+data class DictionaryResult(
+    val ok: Boolean,
+    val word: String = "",
+    val phonetic: String = "",
+    val meanings: List<DictionaryMeaning> = emptyList(),
+    val sourceUrl: String? = null,
+    val error: String? = null
+)
+
+data class WeatherResult(
+    val ok: Boolean,
+    val location: String = "",
+    val temperatureC: Double? = null,
+    val feelsLikeC: Double? = null,
+    val humidity: Double? = null,
+    val windKmh: Double? = null,
+    val condition: String = "",
+    val maxC: Double? = null,
+    val minC: Double? = null,
+    val rainChance: Double? = null,
+    val sourceUrl: String? = null,
+    val error: String? = null
+)
 
 internal data class RawHttpResult(
     val ok: Boolean,
@@ -266,10 +377,54 @@ object AnkitaApiPolicy {
         return "Bearer $safeToken"
     }
 
+    fun sanitizeCitationUrl(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.length > 2048) return null
+        if (trimmed.any { it.isWhitespace() || it.code < 33 || it.code > 126 }) return null
+        val lower = trimmed.lowercase()
+        if (!lower.startsWith("https://") && !lower.startsWith("http://")) return null
+        return try {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "https" && scheme != "http") return null
+            val host = uri.host?.trim().orEmpty()
+            if (host.isEmpty()) return null
+            trimmed
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun encodePathSegment(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.length > 128) return null
+        if (trimmed == "." || trimmed == ".." || trimmed.contains('/') || trimmed.contains('\\') ||
+            trimmed.contains('\n') || trimmed.contains('\r') || trimmed.contains('\u0000')
+        ) {
+            return null
+        }
+        return try {
+            URLEncoder.encode(trimmed, "UTF-8").replace("+", "%20")
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun encodeQueryParam(raw: String): String = try {
+        URLEncoder.encode(raw, "UTF-8")
+    } catch (_: Exception) {
+        raw.replace(Regex("[^A-Za-z0-9._\\-]"), "")
+    }
+
+    private val API_KEY_SECRET_REGEX = Regex(
+        """\b(?:AIza[0-9A-Za-z_\-]{12,}|gsk_[0-9A-Za-z_\-]{12,}|sk-or-[0-9A-Za-z_\-]{10,}|sk-[0-9A-Za-z_\-]{16,})\b"""
+    )
+
     fun redactErrorMessage(raw: String?): String {
         val clean = PairingCredentialUtils.sanitizeErrorMessage(raw)
         return clean
             .replace(Regex("Bearer\\s+(?:\\[REDACTED\\]|[A-Za-z0-9._\\-]+)", RegexOption.IGNORE_CASE), "Bearer [redacted]")
+            .replace(API_KEY_SECRET_REGEX, "[redacted-key]")
             .take(280)
     }
 }
@@ -316,6 +471,101 @@ object AnkitaApiParser {
     fun buildPasswordJson(password: String): String =
         "{\"password\":\"${CloudTtsProtocol.escapeJsonString(password)}\"}"
 
+    fun buildPolicyRequestJson(request: ProviderPolicyRequest): String = buildString {
+        append("{\"freeOnly\":").append(request.freeOnly)
+        append(",\"password\":\"").append(CloudTtsProtocol.escapeJsonString(request.password)).append("\"")
+        append(",\"confirmDisableFreeOnly\":").append(request.confirmDisableFreeOnly)
+        if (!request.reason.isNullOrBlank()) {
+            append(",\"reason\":\"").append(CloudTtsProtocol.escapeJsonString(request.reason.take(200))).append("\"")
+        }
+        append('}')
+    }
+
+    fun buildReorderRequestJson(orderedIds: List<String>): String = buildString {
+        append("{\"orderedIds\":[")
+        orderedIds.map { it.trim() }.filter { it.isNotEmpty() }.forEachIndexed { idx, id ->
+            if (idx > 0) append(',')
+            append('"').append(CloudTtsProtocol.escapeJsonString(id)).append('"')
+        }
+        append("]}")
+    }
+
+    fun buildStringListJson(items: List<String>): String = buildString {
+        append('[')
+        items.map { it.trim() }.filter { it.isNotEmpty() }.forEachIndexed { idx, item ->
+            if (idx > 0) append(',')
+            append('"').append(CloudTtsProtocol.escapeJsonString(item)).append('"')
+        }
+        append(']')
+    }
+
+    fun buildProviderUpdateJson(request: ProviderUpdateRequest): String {
+        val fields = mutableListOf<String>()
+        request.name?.let { fields.add("\"name\":\"${CloudTtsProtocol.escapeJsonString(it)}\"") }
+        request.endpoint?.let { fields.add("\"endpoint\":\"${CloudTtsProtocol.escapeJsonString(it)}\"") }
+        request.enabled?.let { fields.add("\"enabled\":$it") }
+        request.priority?.let { fields.add("\"priority\":$it") }
+        request.model?.let { fields.add("\"model\":\"${CloudTtsProtocol.escapeJsonString(it)}\"") }
+        request.models?.let { fields.add("\"models\":${buildStringListJson(it)}") }
+        request.costClassification?.let { fields.add("\"costClassification\":\"${CloudTtsProtocol.escapeJsonString(it)}\"") }
+        request.freeAllowanceNote?.let { fields.add("\"freeAllowanceNote\":\"${CloudTtsProtocol.escapeJsonString(it)}\"") }
+        request.runtimeApiKey?.let { fields.add("\"runtimeApiKey\":\"${CloudTtsProtocol.escapeJsonString(it)}\"") }
+        request.runtimeAccountId?.let { fields.add("\"runtimeAccountId\":\"${CloudTtsProtocol.escapeJsonString(it)}\"") }
+        return "{${fields.joinToString(",")}}"
+    }
+
+    fun buildAddProviderJson(request: AddProviderRequest): String {
+        val fields = mutableListOf<String>()
+        request.id?.takeIf { it.isNotBlank() }?.let { fields.add("\"id\":\"${CloudTtsProtocol.escapeJsonString(it.trim())}\"") }
+        request.templateId?.takeIf { it.isNotBlank() }?.let { fields.add("\"templateId\":\"${CloudTtsProtocol.escapeJsonString(it.trim())}\"") }
+        fields.add("\"name\":\"${CloudTtsProtocol.escapeJsonString(request.name.trim())}\"")
+        request.endpoint?.takeIf { it.isNotBlank() }?.let { fields.add("\"endpoint\":\"${CloudTtsProtocol.escapeJsonString(it.trim())}\"") }
+        fields.add("\"model\":\"${CloudTtsProtocol.escapeJsonString(request.model.trim())}\"")
+        request.models?.let { fields.add("\"models\":${buildStringListJson(it)}") }
+        request.apiKey?.takeIf { it.isNotBlank() }?.let { fields.add("\"apiKey\":\"${CloudTtsProtocol.escapeJsonString(it.trim())}\"") }
+        request.accountId?.takeIf { it.isNotBlank() }?.let { fields.add("\"accountId\":\"${CloudTtsProtocol.escapeJsonString(it.trim())}\"") }
+        request.priority?.let { fields.add("\"priority\":$it") }
+        request.enabled?.let { fields.add("\"enabled\":$it") }
+        request.costClassification?.takeIf { it.isNotBlank() }?.let { fields.add("\"costClassification\":\"${CloudTtsProtocol.escapeJsonString(it.trim())}\"") }
+        fields.add("\"freeConfirmed\":${request.freeConfirmed}")
+        request.freeAllowanceNote?.takeIf { it.isNotBlank() }?.let { fields.add("\"freeAllowanceNote\":\"${CloudTtsProtocol.escapeJsonString(it.trim())}\"") }
+        return "{${fields.joinToString(",")}}"
+    }
+
+    fun buildAddProviderKeyJson(label: String?, apiKey: String): String {
+        val fields = mutableListOf<String>()
+        label?.takeIf { it.isNotBlank() }?.let { fields.add("\"label\":\"${CloudTtsProtocol.escapeJsonString(it.trim())}\"") }
+        fields.add("\"apiKey\":\"${CloudTtsProtocol.escapeJsonString(apiKey.trim())}\"")
+        return "{${fields.joinToString(",")}}"
+    }
+
+    fun buildUpdateProviderKeyJson(label: String?, enabled: Boolean?, apiKey: String?): String {
+        val fields = mutableListOf<String>()
+        label?.let { fields.add("\"label\":\"${CloudTtsProtocol.escapeJsonString(it.trim())}\"") }
+        enabled?.let { fields.add("\"enabled\":$it") }
+        apiKey?.takeIf { it.isNotBlank() }?.let { fields.add("\"apiKey\":\"${CloudTtsProtocol.escapeJsonString(it.trim())}\"") }
+        return "{${fields.joinToString(",")}}"
+    }
+
+    fun buildTestProviderJson(keyId: String?): String =
+        if (!keyId.isNullOrBlank()) "{\"keyId\":\"${CloudTtsProtocol.escapeJsonString(keyId.trim())}\"}"
+        else "{}"
+
+    fun parseSourcesArray(json: String, fieldName: String = "sources"): List<ResearchSource> {
+        val sourcesArray = extractArraySlice(json, fieldName) ?: return emptyList()
+        return splitTopLevelObjects(sourcesArray).mapNotNull { obj ->
+            val rawUrl = CloudTtsProtocol.extractJsonStringField(obj, "url")
+            val safeUrl = AnkitaApiPolicy.sanitizeCitationUrl(rawUrl) ?: return@mapNotNull null
+            val title = CloudTtsProtocol.extractJsonStringField(obj, "title").orEmpty().trim().ifBlank { safeUrl }
+            val snippet = (
+                CloudTtsProtocol.extractJsonStringField(obj, "snippet")
+                    ?: CloudTtsProtocol.extractJsonStringField(obj, "description")
+                    ?: ""
+                ).trim().take(320)
+            ResearchSource(title = title, url = safeUrl, snippet = snippet)
+        }.take(16)
+    }
+
     fun parseChatSseLine(line: String): ChatStreamEvent? {
         if (!line.startsWith("data:")) return null
         val raw = line.removePrefix("data:").trim()
@@ -324,6 +574,10 @@ object AnkitaApiParser {
             "delta" -> {
                 val delta = CloudTtsProtocol.extractJsonStringField(raw, "text").orEmpty()
                 if (delta.isNotEmpty()) ChatStreamEvent.Delta(delta) else null
+            }
+            "sources" -> {
+                val parsed = parseSourcesArray(raw, "sources")
+                if (parsed.isNotEmpty()) ChatStreamEvent.Sources(parsed) else null
             }
             "done" -> ChatStreamEvent.Done(
                 providerName = CloudTtsProtocol.extractJsonStringField(raw, "providerName").orEmpty(),
@@ -393,17 +647,7 @@ object AnkitaApiParser {
             )
         }
         val answer = CloudTtsProtocol.extractJsonStringField(json, "answer").orEmpty()
-        val sourcesArray = extractArraySlice(json, "sources")
-        val sources = if (sourcesArray != null) {
-            splitTopLevelObjects(sourcesArray).mapNotNull { obj ->
-                val url = CloudTtsProtocol.extractJsonStringField(obj, "url").orEmpty().trim()
-                if (!url.startsWith("https://") && !url.startsWith("http://")) return@mapNotNull null
-                val title = CloudTtsProtocol.extractJsonStringField(obj, "title").orEmpty().ifBlank { url }
-                ResearchSource(title = title, url = url)
-            }
-        } else {
-            emptyList()
-        }
+        val sources = parseSourcesArray(json, "sources")
         return ResearchResult(
             ok = answer.isNotBlank(),
             answer = answer,
@@ -451,6 +695,129 @@ object AnkitaApiParser {
         )
     }
 
+    fun parseProviderMutationResponse(json: String): ProviderMutationResult {
+        val error = CloudTtsProtocol.extractJsonStringField(json, "error")
+        if (!error.isNullOrBlank()) {
+            return ProviderMutationResult(ok = false, error = AnkitaApiPolicy.redactErrorMessage(error))
+        }
+        val ok = extractBooleanField(json, "ok") ?: true
+        val snapshotJson = extractObjectSlice(json, "snapshot")
+        val snapshot = snapshotJson?.let { parseProvidersStatus(it) }
+        return ProviderMutationResult(ok = ok, snapshot = snapshot, error = if (ok) null else "Provider update failed.")
+    }
+
+    fun parseProviderTestResponse(json: String): ProviderTestResult {
+        val error = CloudTtsProtocol.extractJsonStringField(json, "error")
+        val snapshot = extractObjectSlice(json, "snapshot")?.let { parseProvidersStatus(it) }
+        if (!error.isNullOrBlank()) {
+            return ProviderTestResult(ok = false, snapshot = snapshot, error = AnkitaApiPolicy.redactErrorMessage(error))
+        }
+        val ok = extractBooleanField(json, "ok") ?: false
+        val msg = AnkitaApiPolicy.redactErrorMessage(CloudTtsProtocol.extractJsonStringField(json, "message").orEmpty())
+        return ProviderTestResult(
+            ok = ok,
+            latencyMs = extractIntField(json, "latencyMs"),
+            message = msg,
+            status = CloudTtsProtocol.extractJsonStringField(json, "status").orEmpty(),
+            model = CloudTtsProtocol.extractJsonStringField(json, "model").orEmpty(),
+            snapshot = snapshot,
+            error = if (ok) null else msg.ifBlank { "Provider test failed." }
+        )
+    }
+
+    fun parseOpenRouterVerifyResponse(json: String): OpenRouterVerifyResult {
+        val error = CloudTtsProtocol.extractJsonStringField(json, "error")
+        val snapshot = extractObjectSlice(json, "snapshot")?.let { parseProvidersStatus(it) }
+        if (!error.isNullOrBlank()) {
+            return OpenRouterVerifyResult(ok = false, snapshot = snapshot, error = AnkitaApiPolicy.redactErrorMessage(error))
+        }
+        val verified = extractStringArray(json, "verified")
+        val blockedCount = extractIntField(json, "blockedCount") ?: 0
+        return OpenRouterVerifyResult(
+            ok = true,
+            verifiedModels = verified,
+            blockedCount = blockedCount,
+            snapshot = snapshot
+        )
+    }
+
+    fun parseWikiSummaryResponse(json: String): WikiSummaryResult {
+        val error = CloudTtsProtocol.extractJsonStringField(json, "error")
+        if (!error.isNullOrBlank()) {
+            return WikiSummaryResult(ok = false, error = AnkitaApiPolicy.redactErrorMessage(error))
+        }
+        val title = CloudTtsProtocol.extractJsonStringField(json, "title").orEmpty()
+        val extract = CloudTtsProtocol.extractJsonStringField(json, "extract").orEmpty()
+        return WikiSummaryResult(
+            ok = extract.isNotBlank(),
+            title = title,
+            description = CloudTtsProtocol.extractJsonStringField(json, "description").orEmpty(),
+            extract = extract,
+            lang = CloudTtsProtocol.extractJsonStringField(json, "lang") ?: "en",
+            url = AnkitaApiPolicy.sanitizeCitationUrl(CloudTtsProtocol.extractJsonStringField(json, "url")),
+            error = if (extract.isBlank()) "No Wikipedia summary found." else null
+        )
+    }
+
+    fun parseDictionaryResponse(json: String): DictionaryResult {
+        val error = CloudTtsProtocol.extractJsonStringField(json, "error")
+        if (!error.isNullOrBlank()) {
+            return DictionaryResult(ok = false, error = AnkitaApiPolicy.redactErrorMessage(error))
+        }
+        val word = CloudTtsProtocol.extractJsonStringField(json, "word").orEmpty()
+        val meaningsSlice = extractArraySlice(json, "meanings")
+        val meanings = if (meaningsSlice != null) {
+            splitTopLevelObjects(meaningsSlice).map { mObj ->
+                val defsSlice = extractArraySlice(mObj, "definitions")
+                val defs = if (defsSlice != null) {
+                    splitTopLevelObjects(defsSlice).mapNotNull { dObj ->
+                        val def = CloudTtsProtocol.extractJsonStringField(dObj, "definition").orEmpty().trim()
+                        if (def.isEmpty()) null
+                        else DictionaryDefinition(
+                            definition = def,
+                            example = CloudTtsProtocol.extractJsonStringField(dObj, "example").orEmpty().trim()
+                        )
+                    }
+                } else emptyList()
+                DictionaryMeaning(
+                    partOfSpeech = CloudTtsProtocol.extractJsonStringField(mObj, "partOfSpeech") ?: "word",
+                    definitions = defs,
+                    synonyms = extractStringArray(mObj, "synonyms")
+                )
+            }
+        } else emptyList()
+        return DictionaryResult(
+            ok = word.isNotBlank() && meanings.isNotEmpty(),
+            word = word,
+            phonetic = CloudTtsProtocol.extractJsonStringField(json, "phonetic").orEmpty(),
+            meanings = meanings,
+            sourceUrl = AnkitaApiPolicy.sanitizeCitationUrl(CloudTtsProtocol.extractJsonStringField(json, "sourceUrl")),
+            error = if (word.isBlank() || meanings.isEmpty()) "No dictionary entry found." else null
+        )
+    }
+
+    fun parseWeatherResponse(json: String): WeatherResult {
+        val error = CloudTtsProtocol.extractJsonStringField(json, "error")
+        if (!error.isNullOrBlank()) {
+            return WeatherResult(ok = false, error = AnkitaApiPolicy.redactErrorMessage(error))
+        }
+        val location = CloudTtsProtocol.extractJsonStringField(json, "location").orEmpty()
+        return WeatherResult(
+            ok = location.isNotBlank(),
+            location = location,
+            temperatureC = extractDoubleField(json, "temperatureC"),
+            feelsLikeC = extractDoubleField(json, "feelsLikeC"),
+            humidity = extractDoubleField(json, "humidity"),
+            windKmh = extractDoubleField(json, "windKmh"),
+            condition = CloudTtsProtocol.extractJsonStringField(json, "condition").orEmpty(),
+            maxC = extractDoubleField(json, "maxC"),
+            minC = extractDoubleField(json, "minC"),
+            rainChance = extractDoubleField(json, "rainChance"),
+            sourceUrl = AnkitaApiPolicy.sanitizeCitationUrl(CloudTtsProtocol.extractJsonStringField(json, "sourceUrl")),
+            error = if (location.isBlank()) "Could not load weather." else null
+        )
+    }
+
     fun extractBooleanField(json: String, fieldName: String): Boolean? {
         val match = Regex("\"${Regex.escape(fieldName)}\"\\s*:\\s*(true|false)").find(json) ?: return null
         return match.groupValues[1] == "true"
@@ -459,6 +826,80 @@ object AnkitaApiParser {
     fun extractIntField(json: String, fieldName: String): Int? {
         val match = Regex("\"${Regex.escape(fieldName)}\"\\s*:\\s*(-?\\d+)").find(json) ?: return null
         return match.groupValues[1].toIntOrNull()
+    }
+
+    fun extractDoubleField(json: String, fieldName: String): Double? {
+        val match = Regex("\"${Regex.escape(fieldName)}\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)").find(json) ?: return null
+        return match.groupValues[1].toDoubleOrNull()
+    }
+
+    private fun extractStringArray(json: String, fieldName: String): List<String> {
+        val slice = extractArraySlice(json, fieldName) ?: return emptyList()
+        val out = mutableListOf<String>()
+        var i = 1
+        while (i < slice.length - 1) {
+            while (i < slice.length && (slice[i] == ' ' || slice[i] == '\t' || slice[i] == '\n' || slice[i] == '\r' || slice[i] == ',')) i++
+            if (i >= slice.length || slice[i] != '"') break
+            val sb = StringBuilder()
+            i++
+            var closed = false
+            while (i < slice.length) {
+                val ch = slice[i]
+                if (ch == '\\' && i + 1 < slice.length) {
+                    val esc = slice[i + 1]
+                    when (esc) {
+                        '"', '\\', '/' -> { sb.append(esc); i += 2 }
+                        'n' -> { sb.append('\n'); i += 2 }
+                        'r' -> { sb.append('\r'); i += 2 }
+                        't' -> { sb.append('\t'); i += 2 }
+                        'b' -> { sb.append('\b'); i += 2 }
+                        'f' -> { sb.append('\u000C'); i += 2 }
+                        'u' -> {
+                            if (i + 6 <= slice.length) {
+                                slice.substring(i + 2, i + 6).toIntOrNull(16)?.let { sb.append(it.toChar()) }
+                                i += 6
+                            } else { i = slice.length }
+                        }
+                        else -> { sb.append(esc); i += 2 }
+                    }
+                } else if (ch == '"') {
+                    closed = true
+                    i++
+                    break
+                } else {
+                    sb.append(ch)
+                    i++
+                }
+            }
+            if (closed && sb.isNotEmpty()) out.add(sb.toString())
+        }
+        return out
+    }
+
+    private fun extractObjectSlice(json: String, fieldName: String): String? {
+        val keyMatch = Regex("\"${Regex.escape(fieldName)}\"\\s*:\\s*\\{").find(json) ?: return null
+        val start = keyMatch.range.last
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until json.length) {
+            val ch = json[i]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) return json.substring(start, i + 1)
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun extractArraySlice(json: String, fieldName: String): String? {
@@ -665,6 +1106,182 @@ class AnkitaApiClient(context: Context) {
         }
     }
 
+    fun claimAdminPassword(password: String): AdminSessionResult {
+        val gate = AutomationControlState.checkExecutionAllowed("admin_claim")
+        if (!gate.ok) return AdminSessionResult(ok = false, error = gate.message)
+        if (password.isBlank()) return AdminSessionResult(ok = false, error = "Enter a new admin password.")
+        val res = executeJsonRequest(
+            method = "POST",
+            apiPath = "/api/providers/admin/claim",
+            jsonBody = AnkitaApiParser.buildPasswordJson(password),
+            includeAuth = false
+        )
+        if (!res.ok) return AdminSessionResult(ok = false, error = res.error)
+        val token = AnkitaApiPolicy.sanitizeBearerToken(CloudTtsProtocol.extractJsonStringField(res.body, "token"))
+            ?: return AdminSessionResult(ok = false, error = "Server did not return a valid session token.")
+        adminToken.set(token)
+        return AdminSessionResult(ok = true, tokenPresent = true)
+    }
+
+    fun updateProviderPolicy(request: ProviderPolicyRequest): ProviderMutationResult =
+        executeAdminMutation("provider_policy", "POST", "/api/providers/policy", AnkitaApiParser.buildPolicyRequestJson(request))
+
+    fun reorderProviders(orderedIds: List<String>): ProviderMutationResult {
+        if (orderedIds.isEmpty()) return ProviderMutationResult(ok = false, error = "Provide at least one provider ID.")
+        return executeAdminMutation("provider_reorder", "POST", "/api/providers/reorder", AnkitaApiParser.buildReorderRequestJson(orderedIds))
+    }
+
+    fun updateProvider(providerId: String, request: ProviderUpdateRequest): ProviderMutationResult {
+        val safeId = AnkitaApiPolicy.encodePathSegment(providerId)
+            ?: return ProviderMutationResult(ok = false, error = "Invalid provider ID.")
+        return executeAdminMutation("provider_update", "PATCH", "/api/providers/$safeId", AnkitaApiParser.buildProviderUpdateJson(request))
+    }
+
+    fun addProvider(request: AddProviderRequest): ProviderMutationResult {
+        if (request.name.isBlank() || request.model.isBlank()) {
+            return ProviderMutationResult(ok = false, error = "Provider name and model are required.")
+        }
+        return executeAdminMutation("provider_add", "POST", "/api/providers", AnkitaApiParser.buildAddProviderJson(request))
+    }
+
+    fun addProviderKey(providerId: String, label: String?, apiKey: String): ProviderMutationResult {
+        val safeId = AnkitaApiPolicy.encodePathSegment(providerId)
+            ?: return ProviderMutationResult(ok = false, error = "Invalid provider ID.")
+        if (apiKey.isBlank()) return ProviderMutationResult(ok = false, error = "Enter an API key.")
+        return executeAdminMutation(
+            "provider_key_add",
+            "POST",
+            "/api/providers/$safeId/keys",
+            AnkitaApiParser.buildAddProviderKeyJson(label, apiKey)
+        )
+    }
+
+    fun updateProviderKey(
+        providerId: String,
+        keyId: String,
+        label: String? = null,
+        enabled: Boolean? = null,
+        apiKey: String? = null
+    ): ProviderMutationResult {
+        val safeId = AnkitaApiPolicy.encodePathSegment(providerId)
+            ?: return ProviderMutationResult(ok = false, error = "Invalid provider ID.")
+        val safeKeyId = AnkitaApiPolicy.encodePathSegment(keyId)
+            ?: return ProviderMutationResult(ok = false, error = "Invalid key ID.")
+        return executeAdminMutation(
+            "provider_key_update",
+            "PATCH",
+            "/api/providers/$safeId/keys/$safeKeyId",
+            AnkitaApiParser.buildUpdateProviderKeyJson(label, enabled, apiKey)
+        )
+    }
+
+    fun deleteProviderKey(providerId: String, keyId: String): ProviderMutationResult {
+        val safeId = AnkitaApiPolicy.encodePathSegment(providerId)
+            ?: return ProviderMutationResult(ok = false, error = "Invalid provider ID.")
+        val safeKeyId = AnkitaApiPolicy.encodePathSegment(keyId)
+            ?: return ProviderMutationResult(ok = false, error = "Invalid key ID.")
+        return executeAdminMutation("provider_key_delete", "DELETE", "/api/providers/$safeId/keys/$safeKeyId", null)
+    }
+
+    fun deleteProvider(providerId: String): ProviderMutationResult {
+        val safeId = AnkitaApiPolicy.encodePathSegment(providerId)
+            ?: return ProviderMutationResult(ok = false, error = "Invalid provider ID.")
+        return executeAdminMutation("provider_delete", "DELETE", "/api/providers/$safeId", null)
+    }
+
+    fun testProvider(providerId: String, keyId: String? = null): ProviderTestResult {
+        val gate = AutomationControlState.checkExecutionAllowed("provider_test")
+        if (!gate.ok) return ProviderTestResult(ok = false, error = gate.message)
+        if (!hasAdminSession()) return ProviderTestResult(ok = false, error = "Admin sign-in required.")
+        val safeId = AnkitaApiPolicy.encodePathSegment(providerId)
+            ?: return ProviderTestResult(ok = false, error = "Invalid provider ID.")
+        val res = executeJsonRequest(
+            method = "POST",
+            apiPath = "/api/providers/$safeId/test",
+            jsonBody = AnkitaApiParser.buildTestProviderJson(keyId),
+            includeAuth = true,
+            readTimeoutMs = 25_000
+        )
+        return if (res.ok) AnkitaApiParser.parseProviderTestResponse(res.body)
+        else ProviderTestResult(ok = false, error = res.error)
+    }
+
+    fun verifyOpenRouterModels(): OpenRouterVerifyResult {
+        val gate = AutomationControlState.checkExecutionAllowed("provider_verify_models")
+        if (!gate.ok) return OpenRouterVerifyResult(ok = false, error = gate.message)
+        if (!hasAdminSession()) return OpenRouterVerifyResult(ok = false, error = "Admin sign-in required.")
+        val res = executeJsonRequest(
+            method = "POST",
+            apiPath = "/api/providers/openrouter/verify-models",
+            jsonBody = "{}",
+            includeAuth = true,
+            readTimeoutMs = 25_000
+        )
+        return if (res.ok) AnkitaApiParser.parseOpenRouterVerifyResponse(res.body)
+        else OpenRouterVerifyResult(ok = false, error = res.error)
+    }
+
+    fun clearProviderLogs(): ProviderMutationResult =
+        executeAdminMutation("provider_logs_clear", "POST", "/api/providers/logs/clear", "{}")
+
+    private fun executeAdminMutation(
+        actionName: String,
+        method: String,
+        apiPath: String,
+        jsonBody: String?
+    ): ProviderMutationResult {
+        val gate = AutomationControlState.checkExecutionAllowed(actionName)
+        if (!gate.ok) return ProviderMutationResult(ok = false, error = gate.message)
+        if (!hasAdminSession()) return ProviderMutationResult(ok = false, error = "Admin sign-in required.")
+        val res = executeJsonRequest(
+            method = method,
+            apiPath = apiPath,
+            jsonBody = jsonBody,
+            includeAuth = true
+        )
+        return if (res.ok) AnkitaApiParser.parseProviderMutationResponse(res.body)
+        else ProviderMutationResult(ok = false, error = res.error)
+    }
+
+    fun fetchWikiSummary(query: String, lang: String = "en"): WikiSummaryResult {
+        val clean = query.trim().take(120)
+        if (clean.isEmpty()) return WikiSummaryResult(ok = false, error = "Enter a topic to search.")
+        val safeLang = if (lang.equals("hi", ignoreCase = true)) "hi" else "en"
+        val res = executeJsonRequest(
+            method = "GET",
+            apiPath = "/api/free/wiki?q=${AnkitaApiPolicy.encodeQueryParam(clean)}&lang=$safeLang",
+            jsonBody = null,
+            includeAuth = false
+        )
+        return if (res.ok) AnkitaApiParser.parseWikiSummaryResponse(res.body)
+        else WikiSummaryResult(ok = false, error = res.error)
+    }
+
+    fun defineWord(word: String): DictionaryResult {
+        val clean = word.trim().take(60)
+        if (clean.isEmpty()) return DictionaryResult(ok = false, error = "Enter a word to define.")
+        val res = executeJsonRequest(
+            method = "GET",
+            apiPath = "/api/free/define?word=${AnkitaApiPolicy.encodeQueryParam(clean)}",
+            jsonBody = null,
+            includeAuth = false
+        )
+        return if (res.ok) AnkitaApiParser.parseDictionaryResponse(res.body)
+        else DictionaryResult(ok = false, error = res.error)
+    }
+
+    fun fetchWeather(city: String = "Gaya"): WeatherResult {
+        val clean = city.trim().ifBlank { "Gaya" }.take(80)
+        val res = executeJsonRequest(
+            method = "GET",
+            apiPath = "/api/free/weather?city=${AnkitaApiPolicy.encodeQueryParam(clean)}",
+            jsonBody = null,
+            includeAuth = false
+        )
+        return if (res.ok) AnkitaApiParser.parseWeatherResponse(res.body)
+        else WeatherResult(ok = false, error = res.error)
+    }
+
     /**
      * Streams a full AI chat reply over SSE (`POST /api/chat`) without truncating output.
      * Always invoke on a background thread.
@@ -673,7 +1290,8 @@ class AnkitaApiClient(context: Context) {
         request: ChatStreamRequest,
         isCancelled: () -> Boolean = { false },
         onDelta: (String) -> Unit = {},
-        onSentence: ((SentenceChunk) -> Unit)? = null
+        onSentence: ((SentenceChunk) -> Unit)? = null,
+        onSources: (List<ResearchSource>) -> Unit = {}
     ): ChatStreamResult {
         if (shuttingDown.get()) {
             return ChatStreamResult(ok = false, fullText = "", errorMessage = "API client is shutting down.")
@@ -756,6 +1374,7 @@ class AnkitaApiClient(context: Context) {
             }
 
             val fullText = StringBuilder()
+            val collectedSources = LinkedHashMap<String, ResearchSource>()
             var providerName = ""
             var modelName = ""
             var streamError: String? = null
@@ -768,6 +1387,12 @@ class AnkitaApiClient(context: Context) {
                             fullText.append(evt.text)
                             onDelta(evt.text)
                             sentenceDispatcher?.append(evt.text)
+                        }
+                        is ChatStreamEvent.Sources -> {
+                            for (src in evt.sources) {
+                                collectedSources.putIfAbsent(src.url, src)
+                            }
+                            onSources(collectedSources.values.toList())
                         }
                         is ChatStreamEvent.Done -> {
                             providerName = evt.providerName
@@ -783,17 +1408,29 @@ class AnkitaApiClient(context: Context) {
 
             if (aborted()) {
                 sentenceDispatcher?.clear()
-                return ChatStreamResult(ok = false, fullText = fullText.toString(), errorMessage = "Cancelled")
+                return ChatStreamResult(
+                    ok = false,
+                    fullText = fullText.toString(),
+                    sources = collectedSources.values.toList(),
+                    errorMessage = "Cancelled"
+                )
             }
 
             sentenceDispatcher?.flush()
             val text = fullText.toString().trim()
             if (text.isNotEmpty()) {
-                ChatStreamResult(ok = true, fullText = text, providerName = providerName, model = modelName)
+                ChatStreamResult(
+                    ok = true,
+                    fullText = text,
+                    providerName = providerName,
+                    model = modelName,
+                    sources = collectedSources.values.toList()
+                )
             } else {
                 ChatStreamResult(
                     ok = false,
                     fullText = "",
+                    sources = collectedSources.values.toList(),
                     errorMessage = streamError ?: "No response received from AI providers."
                 )
             }
@@ -890,6 +1527,13 @@ class AnkitaApiClient(context: Context) {
             AnkitaApiParser.evaluateJsonHttpResponse(code = code, body = body, cancelled = cancelled)
         } catch (_: CloudTtsPayloadTooLargeException) {
             RawHttpResult(false, lastCode, "", "Response exceeded 2 MB limit.")
+        } catch (_: ProtocolException) {
+            RawHttpResult(
+                false,
+                0,
+                "",
+                "HTTP $method is not supported by Android HttpURLConnection on this device."
+            )
         } catch (e: Exception) {
             if (shuttingDown.get() || !requestRegistry.isActive(reqId)) {
                 RawHttpResult(false, lastCode, "", "Request cancelled.")

@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,19 +32,36 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Swipe
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -51,7 +69,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -66,42 +84,42 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.ankita.companion.ui.AnkitaApiClientHolder
+import com.ankita.companion.ui.AnkitaColors
+import com.ankita.companion.ui.AnkitaDestination
+import com.ankita.companion.ui.AnkitaLayoutPolicy
+import com.ankita.companion.ui.AnkitaNavigationState
+import com.ankita.companion.ui.AnkitaShellStatus
+import com.ankita.companion.ui.AnkitaTheme
+import com.ankita.companion.ui.ControlSection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-private val AmoledBg = Color(0xFF05070D)
-private val SurfaceCard = Color(0xFF0B101B)
-private val SurfaceSubtle = Color(0xFF121A2B)
-private val BorderHairline = Color(0xFF1E2940)
-private val CyanAccent = Color(0xFF22D3EE)
-private val PurpleAccent = Color(0xFFA855F7)
-private val TextPrimary = Color(0xFFEDF2FA)
-private val TextSecondary = Color(0xFF94A3B8)
-private val SuccessGreen = Color(0xFF10B981)
-private val WarnAmber = Color(0xFFF59E0B)
-
-private val AnkitaDarkColors = darkColorScheme(
-    primary = CyanAccent,
-    onPrimary = AmoledBg,
-    secondary = PurpleAccent,
-    background = AmoledBg,
-    surface = SurfaceCard,
-    onBackground = TextPrimary,
-    onSurface = TextPrimary,
-    outline = BorderHairline
-)
+private val AmoledBg = AnkitaColors.Background
+private val SurfaceCard = AnkitaColors.Card
+private val SurfaceSubtle = AnkitaColors.SurfaceSubtle
+private val BorderHairline = AnkitaColors.BorderHairline
+private val CyanAccent = AnkitaColors.Cyan
+private val PurpleAccent = AnkitaColors.Purple
+private val TextPrimary = AnkitaColors.TextPrimary
+private val TextSecondary = AnkitaColors.TextSecondary
+private val SuccessGreen = AnkitaColors.Green
+private val WarnAmber = AnkitaColors.Amber
 
 /**
  * Process-scoped holder so Activity recreation/rotation on tablets never cancels
@@ -118,10 +136,18 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MaterialTheme(colorScheme = AnkitaDarkColors) {
+            AnkitaTheme {
                 GestureCompanionScreen()
             }
         }
+    }
+
+    override fun onDestroy() {
+        // Never tear down the shared API client on configuration changes / rotation.
+        if (isFinishing && !isChangingConfigurations) {
+            AnkitaApiClientHolder.shutdown()
+        }
+        super.onDestroy()
     }
 }
 
@@ -210,6 +236,11 @@ private fun GestureCompanionScreen() {
     val controlState by AutomationControlState.state.collectAsState()
     var deviceHealth by remember(context) { mutableStateOf(DeviceHealthProvider.readSnapshot(context)) }
 
+    val apiClient = remember(context) { AnkitaApiClientHolder.get(context) }
+    var navState by remember { mutableStateOf(AnkitaNavigationState()) }
+    var savedSessionCount by remember { mutableIntStateOf(0) }
+    var remoteBridgeFeedback by remember { mutableStateOf<String?>(null) }
+
     val bridgeClient = remember { BridgeClientHolder.client }
     val bridgeRunning by bridgeClient.isRunning.collectAsState()
     val bridgeConnState by bridgeClient.connectionState.collectAsState()
@@ -227,6 +258,32 @@ private fun GestureCompanionScreen() {
     var localBridgeRunning by remember { mutableStateOf(LocalBridgeServer.isRunning()) }
     var localBrowserConnected by remember { mutableStateOf(LocalBridgeServer.isBrowserConnected()) }
     val activity = context as? ComponentActivity
+
+    val shellStatus = remember(storedCreds.bridgeUrl, remoteBridgeEnabled, savedSessionCount) {
+        AnkitaShellStatus(
+            activeProviderName = null,
+            backendOnline = apiClient.resolveBaseUrl() != null,
+            remoteBridgeEnabled = remoteBridgeEnabled,
+            savedSessionCount = savedSessionCount
+        )
+    }
+
+    LaunchedEffect(navState.selectedDestination, navState.selectedControlSection) {
+        scrollState.scrollTo(0)
+    }
+
+    LaunchedEffect(isResumed, storedCreds.deviceId) {
+        if (isResumed) {
+            val count = withContext(Dispatchers.IO) {
+                try {
+                    ChatHistoryStore.listSessions(context).size
+                } catch (_: Exception) {
+                    0
+                }
+            }
+            savedSessionCount = count
+        }
+    }
 
     DisposableEffect(bridgeClient, activity) {
         onDispose {
@@ -275,25 +332,56 @@ private fun GestureCompanionScreen() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    fun togglePauseAll(paused: Boolean) {
+        AutomationControlState.setPaused(paused)
+        if (paused) {
+            WakeWordService.forcePauseForPauseAll(context)
+        }
+        GestureAccessibilityService.emitLog(
+            if (paused) "⚠ All automation paused by user (AI chat remains available)"
+            else "✓ Automation resumed by user"
+        )
+        AutomationHistoryManager.record(
+            action = if (paused) "pause_all" else "resume_all",
+            source = "user",
+            summary = if (paused) "Paused all automation" else "Resumed automation",
+            status = AutomationStatus.EXECUTED
+        )
+    }
+
+    fun resumeFromEmergencyStop() {
+        AutomationControlState.clearEmergencyStop()
+        GestureAccessibilityService.emitLog("✓ Emergency Stop cleared by user")
+        AutomationHistoryManager.record(
+            action = "emergency_resume",
+            source = "user",
+            summary = "Explicitly resumed after Emergency Stop",
+            status = AutomationStatus.EXECUTED
+        )
+    }
+
     fun triggerEmergencyStopAll() {
         AutomationControlState.triggerEmergencyStop("Emergency Stop activated by user")
+        AnkitaApiClientHolder.cancelActive()
         WakeWordService.forceStopForEmergencyStop(context)
         bridgeClient.stop(silent = false)
         val cancelled = ActionConfirmationManager.cancelAll("Cancelled by Emergency Stop")
         GestureAccessibilityService.emitLog(
-            "⚠ [SECURITY_BLOCKED] Emergency Stop active — voice & bridge halted" +
+            "⚠ [SECURITY_BLOCKED] Emergency Stop active — API requests, voice & bridge halted" +
                 if (cancelled > 0) " ($cancelled confirmation(s) cancelled)" else ""
         )
         AutomationHistoryManager.record(
             action = "emergency_stop",
             source = "user",
-            summary = "Emergency Stop activated — all automation blocked",
+            summary = "Emergency Stop activated — all automation and active requests halted",
             status = AutomationStatus.BLOCKED_SECURITY
         )
         deviceHealth = DeviceHealthProvider.readSnapshot(context)
     }
 
     fun revokeAndClearAll() {
+        AnkitaApiClientHolder.clearAdminSession()
+        AnkitaApiClientHolder.cancelActive()
         WakeWordService.clearVoiceBuffersForRevoke(context)
         bridgeClient.revoke()
         ActionConfirmationManager.cancelAll("Cancelled on connection revoke")
@@ -302,6 +390,9 @@ private fun GestureCompanionScreen() {
         AutomationHistoryManager.clear()
         GestureAccessibilityService.clearLogs()
         AutomationControlState.resetForRevoke()
+        if (chatCleared) {
+            savedSessionCount = 0
+        }
         if (revokeResult.ok && chatCleared) {
             storedCreds = PairingCredentialUtils.emptyRevokedState(SecureDeviceStore.getEncryptionStatus())
             pairingError = null
@@ -376,124 +467,202 @@ private fun GestureCompanionScreen() {
 
     val automationEnabled = isSettingEnabled && isConnected && !controlState.isExecutionBlocked
 
-    Scaffold(
-        containerColor = AmoledBg
-    ) { innerPadding ->
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            val isTabletWide = maxWidth >= 720.dp
-            Column(
+    val serviceActive = isSettingEnabled && isConnected
+    val configuredServerHost = remember(storedCreds.bridgeUrl) {
+        if (AnkitaApiPolicy.normalizeAndValidateHttpsBaseUrl(storedCreds.bridgeUrl) != null) {
+            PairingCredentialUtils.extractHost(storedCreds.bridgeUrl)
+        } else {
+            null
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isTabletWide = AnkitaLayoutPolicy.isTabletWide(maxWidth.value)
+
+        Scaffold(
+            containerColor = AmoledBg,
+            bottomBar = {
+                if (!isTabletWide) {
+                    AnkitaCompactBottomBar(
+                        selectedDestination = navState.selectedDestination,
+                        onSelect = { navState = navState.navigateTo(it) }
+                    )
+                }
+            }
+        ) { innerPadding ->
+            Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(scrollState)
-                    .padding(horizontal = if (isTabletWide) 24.dp else 16.dp, vertical = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .padding(innerPadding)
             ) {
-                // Header
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = "ANKITA AI",
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextPrimary
-                        )
-                        Text(
-                            text = "Unified Android AI Assistant · Chat, Live Voice & Device Control",
-                            fontSize = 13.sp,
-                            color = TextSecondary
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(SurfaceSubtle)
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = "v${deviceHealth.appVersion}",
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = CyanAccent
-                        )
-                    }
+                if (isTabletWide) {
+                    AnkitaTabletNavigationRail(
+                        selectedDestination = navState.selectedDestination,
+                        onSelect = { navState = navState.navigateTo(it) }
+                    )
+                    VerticalDivider(color = BorderHairline)
                 }
 
-                // Visible Microphone / Capture / Safety Banner
-                LiveActivityIndicatorBanner(
-                    controlState = controlState,
-                    liveVoice = liveVoice,
-                    wakeRunning = wakeRunning
-                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                ) {
+                    AnkitaGlobalHeaderBar(
+                        isTabletWide = isTabletWide,
+                        navState = navState,
+                        appVersion = deviceHealth.appVersion,
+                        controlState = controlState,
+                        onTogglePause = { togglePauseAll(!controlState.paused) },
+                        onEmergencyStop = { triggerEmergencyStopAll() },
+                        onResumeFromEmergencyStop = { resumeFromEmergencyStop() },
+                        onSelectControlSection = { section ->
+                            navState = navState.navigateToControl(section)
+                        }
+                    )
+                    HorizontalDivider(color = BorderHairline)
 
-                // Phase 1 Security Center + Device Health (side-by-side on tablets)
-                ResponsiveDashboardPair(
-                    isWideScreen = isTabletWide,
-                    first = {
-                        SecurityCenterCard(
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(scrollState)
+                            .padding(
+                                horizontal = if (isTabletWide) 24.dp else 16.dp,
+                                vertical = 16.dp
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        // Visible Microphone / Capture / Safety Banner across all destinations
+                        LiveActivityIndicatorBanner(
                             controlState = controlState,
-                            encryptedAtRest = storedCreds.encryptedAtRest,
-                            encryptionStatus = storedCreds.encryptionStatus,
-                            deviceId = storedCreds.deviceId,
-                            onTogglePause = { paused ->
-                                AutomationControlState.setPaused(paused)
-                                if (paused) {
-                                    WakeWordService.forcePauseForPauseAll(context)
-                                }
-                                GestureAccessibilityService.emitLog(
-                                    if (paused) "⚠ All automation paused by user"
-                                    else "✓ Automation resumed by user"
-                                )
-                                AutomationHistoryManager.record(
-                                    action = if (paused) "pause_all" else "resume_all",
-                                    source = "user",
-                                    summary = if (paused) "Paused all automation" else "Resumed automation",
-                                    status = AutomationStatus.EXECUTED
-                                )
-                            },
-                            onEmergencyStop = { triggerEmergencyStopAll() },
-                            onResumeFromEmergencyStop = {
-                                AutomationControlState.clearEmergencyStop()
-                                GestureAccessibilityService.emitLog("✓ Emergency Stop cleared by user")
-                                AutomationHistoryManager.record(
-                                    action = "emergency_resume",
-                                    source = "user",
-                                    summary = "Explicitly resumed after Emergency Stop",
-                                    status = AutomationStatus.EXECUTED
-                                )
-                            },
-                            onRevokeAndClear = { revokeAndClearAll() }
+                            liveVoice = liveVoice,
+                            wakeRunning = wakeRunning
                         )
-                    },
-                    second = {
-                        DeviceHealthCard(
-                            health = deviceHealth,
-                            onRefresh = {
-                                deviceHealth = DeviceHealthProvider.readSnapshot(context)
-                                permSnapshot = PermissionManager.snapshot(context)
-                            }
-                        )
-                    }
-                )
 
-            // 1. Live Service Status Card
-            val serviceActive = isSettingEnabled && isConnected
-            Card(
-                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                border = BorderStroke(
-                    1.dp,
-                    if (serviceActive) SuccessGreen.copy(alpha = 0.6f) else WarnAmber.copy(alpha = 0.5f)
-                ),
+                        // Surface pending confirmations anywhere so safety approvals are never missed
+                        if (pendingConfirmations.isNotEmpty() &&
+                            !(navState.selectedDestination == AnkitaDestination.CONTROL &&
+                                navState.selectedControlSection == ControlSection.COMPANION)
+                        ) {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                                border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.7f)),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${pendingConfirmations.size} action confirmation(s) pending",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = WarnAmber,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedButton(
+                                        onClick = { navState = navState.navigateToControl(ControlSection.COMPANION) },
+                                        border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.7f)),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Review", color = WarnAmber, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+
+                        when (navState.selectedDestination) {
+                            AnkitaDestination.HOME -> {
+                                // Phase 1 Security Center + Device Health (side-by-side on tablets)
+                                ResponsiveDashboardPair(
+                                    isWideScreen = isTabletWide,
+                                    first = {
+                                        SecurityCenterCard(
+                                            controlState = controlState,
+                                            encryptedAtRest = storedCreds.encryptedAtRest,
+                                            encryptionStatus = storedCreds.encryptionStatus,
+                                            deviceId = storedCreds.deviceId,
+                                            onTogglePause = { paused -> togglePauseAll(paused) },
+                                            onEmergencyStop = { triggerEmergencyStopAll() },
+                                            onResumeFromEmergencyStop = { resumeFromEmergencyStop() },
+                                            onRevokeAndClear = { revokeAndClearAll() }
+                                        )
+                                    },
+                                    second = {
+                                        DeviceHealthCard(
+                                            health = deviceHealth,
+                                            onRefresh = {
+                                                deviceHealth = DeviceHealthProvider.readSnapshot(context)
+                                                permSnapshot = PermissionManager.snapshot(context)
+                                            }
+                                        )
+                                    }
+                                )
+
+                                // Unified Workspace Overview & Quick Launch
+                                SectionCard(title = "Unified Workspace") {
+                                    Text(
+                                        text = buildString {
+                                            append("HTTPS backend: ")
+                                            append(configuredServerHost ?: "Not configured")
+                                            append(" · Saved chats: ${shellStatus.savedSessionCount}")
+                                            append(" · Remote bridge: ")
+                                            append(if (shellStatus.remoteBridgeEnabled) "Enabled (opt-in)" else "Off (default)")
+                                        },
+                                        fontSize = 12.sp,
+                                        color = TextSecondary
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = { navState = navState.navigateTo(AnkitaDestination.CHAT) },
+                                            border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Chat", color = CyanAccent, fontSize = 12.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { navState = navState.navigateTo(AnkitaDestination.VOICE) },
+                                            border = BorderStroke(1.dp, PurpleAccent.copy(alpha = 0.6f)),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Voice", color = PurpleAccent, fontSize = 12.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { navState = navState.navigateTo(AnkitaDestination.RESEARCH) },
+                                            border = BorderStroke(1.dp, BorderHairline),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Research", color = TextPrimary, fontSize = 12.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { navState = navState.navigateToControl(ControlSection.COMPANION) },
+                                            border = BorderStroke(1.dp, BorderHairline),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Control", color = TextPrimary, fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+
+                                // 1. Live Service Status Card
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (serviceActive) SuccessGreen.copy(alpha = 0.6f) else WarnAmber.copy(alpha = 0.5f)
+                                    ),
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -568,7 +737,24 @@ private fun GestureCompanionScreen() {
                     }
                 }
             }
+                            }
 
+                            AnkitaDestination.CHAT -> {
+                                PlaceholderFeatureCard(
+                                    title = "AI Chat & Encrypted History",
+                                    badge = "Phase C2",
+                                    description = "Streaming SSE chat with citation sources, conversation list, and Android Keystore AES-256-GCM persistence is scheduled for Phase C2. AnkitaApiClient.streamChat() and ChatHistoryStore are already wired underneath.",
+                                    details = listOf(
+                                        "Saved encrypted sessions: ${shellStatus.savedSessionCount}",
+                                        "HTTPS backend: ${configuredServerHost ?: "Configure in Control → API Settings"}",
+                                        "Safety policy: ${if (AnkitaLayoutPolicy.canUseAiChat(controlState)) "AI chat allowed (${AnkitaLayoutPolicy.safetyBadgeLabel(controlState)})" else "Blocked by Emergency Stop"}"
+                                    ),
+                                    actionLabel = "Configure Server URL",
+                                    onAction = { navState = navState.navigateToControl(ControlSection.API_SETTINGS) }
+                                )
+                            }
+
+                            AnkitaDestination.VOICE -> {
             // Voice & Wake Word ("Hey ANKITA") Honest Local Standby Card
             SectionCard(title = "Voice & Wake Word (\"Hey ANKITA\")") {
                 Row(
@@ -885,7 +1071,46 @@ private fun GestureCompanionScreen() {
                     }
                 }
             }
+                            }
 
+                            AnkitaDestination.RESEARCH -> {
+                                PlaceholderFeatureCard(
+                                    title = "Web Search & Deep Research",
+                                    badge = "Phase C3",
+                                    description = "The research interface with citations and instant student lookups is scheduled for Phase C3. All backend API methods are already extended in AnkitaApiClient.",
+                                    details = listOf(
+                                        "Deep research: POST /api/research/deep",
+                                        "Quick lookups: GET /api/free/wiki, /api/free/define, /api/free/weather",
+                                        "HTTPS backend: ${configuredServerHost ?: "Configure in Control → API Settings"}"
+                                    ),
+                                    actionLabel = "Open API Settings",
+                                    onAction = { navState = navState.navigateToControl(ControlSection.API_SETTINGS) }
+                                )
+                            }
+
+                            AnkitaDestination.CONTROL -> {
+                                ControlSectionSelector(
+                                    selected = navState.selectedControlSection,
+                                    onSelect = { navState = navState.navigateToControl(it) }
+                                )
+
+                                when (navState.selectedControlSection) {
+                                    ControlSection.PROVIDERS -> {
+                                        PlaceholderFeatureCard(
+                                            title = "AI Providers & Automatic Failover",
+                                            badge = "Phase C4",
+                                            description = "Provider priority management, key rotation, health tests, and OpenRouter free-model verification are scheduled for Phase C4. No API keys are ever embedded in this APK.",
+                                            details = listOf(
+                                                "Supported server-side providers: Gemini, Groq, OpenRouter, Cloudflare",
+                                                "Admin methods wired in AnkitaApiClient (in-memory Bearer session only)",
+                                                "HTTPS backend: ${configuredServerHost ?: "Configure in Control → API Settings"}"
+                                            ),
+                                            actionLabel = "Open API Settings",
+                                            onAction = { navState = navState.navigateToControl(ControlSection.API_SETTINGS) }
+                                        )
+                                    }
+
+                                    ControlSection.COMPANION -> {
             // Pending Action Confirmations (only shown when irreversible actions await approval)
             if (pendingConfirmations.isNotEmpty()) {
                 SectionCard(title = "Confirm Action (${pendingConfirmations.size})") {
@@ -931,6 +1156,37 @@ private fun GestureCompanionScreen() {
                 }
             }
 
+            CompanionControlsSection(
+                automationEnabled = automationEnabled,
+                quickActionText = quickActionText,
+                onQuickActionTextChange = { quickActionText = it },
+                delayBeforeRun = delayBeforeRun,
+                onDelayBeforeRunChange = { delayBeforeRun = it },
+                countdownText = countdownText,
+                tapX = tapX,
+                onTapXChange = { tapX = it },
+                tapY = tapY,
+                onTapYChange = { tapY = it },
+                startX = startX,
+                onStartXChange = { startX = it },
+                startY = startY,
+                onStartYChange = { startY = it },
+                endX = endX,
+                onEndXChange = { endX = it },
+                endY = endY,
+                onEndYChange = { endY = it },
+                durationMs = durationMs,
+                onDurationMsChange = { durationMs = it },
+                testPadTaps = testPadTaps,
+                onIncrementTestPadTaps = { testPadTaps++ },
+                logs = logs,
+                automationHistory = automationHistory,
+                onRunDeviceControl = { label, block -> runDeviceControl(label, block) },
+                onRunWithOptionalDelay = { label, block -> runWithOptionalDelay(label, block) }
+            )
+                                    }
+
+                                    ControlSection.SETTINGS -> {
             // Phase 1 Permission Center with clear per-permission rationale
             PermissionDashboardCard(
                 permSnapshot = permSnapshot,
@@ -940,6 +1196,77 @@ private fun GestureCompanionScreen() {
                 onOpenNotificationListenerSettings = { PermissionManager.openNotificationListenerSettings(context) }
             )
 
+            // Optional Remote Browser-to-Tablet Bridge (Disabled by default)
+            SectionCard(title = "Optional Remote Bridge") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = if (remoteBridgeEnabled) "Remote Bridge Enabled" else "Remote Bridge Disabled (Recommended)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (remoteBridgeEnabled) WarnAmber else SuccessGreen
+                        )
+                        Text(
+                            text = "Optional browser-to-tablet control. Not required for normal on-device AI chat, voice, or device control.",
+                            fontSize = 11.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = remoteBridgeEnabled,
+                        onCheckedChange = { shouldEnable ->
+                            val saved = RemoteBridgeSettings.setEnabled(context, shouldEnable)
+                            if (saved) {
+                                remoteBridgeEnabled = shouldEnable
+                                remoteBridgeFeedback = if (shouldEnable) {
+                                    "Remote bridge enabled. Configure pairing under Control → API Settings."
+                                } else {
+                                    "Remote bridge disabled and stopped."
+                                }
+                                if (shouldEnable) {
+                                    bridgeClient.ensureConnectedIfConfigured()
+                                } else {
+                                    bridgeClient.stop(silent = true)
+                                }
+                            } else {
+                                remoteBridgeFeedback = "Could not persist remote bridge preference."
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AmoledBg,
+                            checkedTrackColor = WarnAmber
+                        )
+                    )
+                }
+                remoteBridgeFeedback?.let { note ->
+                    Text(text = note, fontSize = 11.sp, color = CyanAccent)
+                }
+            }
+
+            // 7. Security & Caveats Note
+            SectionCard(title = "Android Security & Caveats") {
+                Text(
+                    text = "• Manual consent required: Android never allows apps to enable an AccessibilityService silently.\n" +
+                        "• Android 13+ sideloading: If the toggle is greyed out as \"Restricted setting\", open App Info → ⋮ → Allow restricted settings.\n" +
+                        "• Restricted surfaces: Gestures cannot interact with lock screens, FLAG_SECURE banking/password windows, permission dialogs, or protected SystemUI areas.\n" +
+                        "• Overlays & conflicts: System overlays or active touch interactions can cause onCancelled().",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = TextSecondary
+                )
+            }
+                                    }
+
+                                    ControlSection.API_SETTINGS -> {
             // Live Voice Bridge Pairing Card (Direct on-device + optional public remote URL)
             SectionCard(title = "Pair with Ankita Talk Live") {
                 Box(
@@ -1113,32 +1440,83 @@ private fun GestureCompanionScreen() {
                 }
             }
 
-            // Native Device Hardware Controls Card
-            SectionCard(title = "Device Controls") {
+            PlaceholderFeatureCard(
+                title = "Admin Session & Server Key Safety",
+                badge = "Phase C4",
+                description = "Admin password sign-in and server-side provider key management will appear here in Phase C4. Admin Bearer tokens stay in memory only and are cleared on sign-out, Revoke, or shutdown.",
+                details = listOf(
+                    "No provider API keys are persisted inside the APK",
+                    "Remote bridge toggle is in Control → Safety & Settings (off by default)"
+                )
+            )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(12.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompanionControlsSection(
+    automationEnabled: Boolean,
+    quickActionText: String,
+    onQuickActionTextChange: (String) -> Unit,
+    delayBeforeRun: Boolean,
+    onDelayBeforeRunChange: (Boolean) -> Unit,
+    countdownText: String?,
+    tapX: String,
+    onTapXChange: (String) -> Unit,
+    tapY: String,
+    onTapYChange: (String) -> Unit,
+    startX: String,
+    onStartXChange: (String) -> Unit,
+    startY: String,
+    onStartYChange: (String) -> Unit,
+    endX: String,
+    onEndXChange: (String) -> Unit,
+    endY: String,
+    onEndYChange: (String) -> Unit,
+    durationMs: String,
+    onDurationMsChange: (String) -> Unit,
+    testPadTaps: Int,
+    onIncrementTestPadTaps: () -> Unit,
+    logs: List<String>,
+    automationHistory: List<AutomationRecord>,
+    onRunDeviceControl: (String, (GestureAccessibilityService) -> Unit) -> Unit,
+    onRunWithOptionalDelay: (String, (GestureAccessibilityService) -> Unit) -> Unit
+) {
+    // Native Device Hardware Controls Card
+    SectionCard(title = "Device Controls") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { runDeviceControl("set_flashlight") { it.setFlashlight("toggle") } },
+                        onClick = { onRunDeviceControl("set_flashlight") { it.setFlashlight("toggle") } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
                         modifier = Modifier.weight(1f)
                     ) { Text("Torch", color = CyanAccent, fontSize = 12.sp) }
                     OutlinedButton(
-                        onClick = { runDeviceControl("set_volume") { it.adjustDeviceVolume("down") } },
+                        onClick = { onRunDeviceControl("set_volume") { it.adjustDeviceVolume("down") } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Vol -", color = TextPrimary, fontSize = 12.sp) }
                     OutlinedButton(
-                        onClick = { runDeviceControl("set_volume") { it.adjustDeviceVolume("up") } },
+                        onClick = { onRunDeviceControl("set_volume") { it.adjustDeviceVolume("up") } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Vol +", color = TextPrimary, fontSize = 12.sp) }
                     OutlinedButton(
-                        onClick = { runDeviceControl("set_volume") { it.adjustDeviceVolume("mute") } },
+                        onClick = { onRunDeviceControl("set_volume") { it.adjustDeviceVolume("mute") } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
@@ -1149,25 +1527,25 @@ private fun GestureCompanionScreen() {
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { runDeviceControl("open_notifications") { it.openNotificationsShade() } },
+                        onClick = { onRunDeviceControl("open_notifications") { it.openNotificationsShade() } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Alerts", color = TextPrimary, fontSize = 11.sp) }
                     OutlinedButton(
-                        onClick = { runDeviceControl("open_quick_settings") { it.openQuickSettingsShade() } },
+                        onClick = { onRunDeviceControl("open_quick_settings") { it.openQuickSettingsShade() } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Quick Set.", color = TextPrimary, fontSize = 11.sp) }
                     OutlinedButton(
-                        onClick = { runDeviceControl("take_screenshot") { it.takeDeviceScreenshot() } },
+                        onClick = { onRunDeviceControl("take_screenshot") { it.takeDeviceScreenshot() } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, PurpleAccent.copy(alpha = 0.6f)),
                         modifier = Modifier.weight(1f)
                     ) { Text("Shot", color = PurpleAccent, fontSize = 11.sp) }
                     OutlinedButton(
-                        onClick = { runDeviceControl("lock_screen") { it.lockDeviceScreen() } },
+                        onClick = { onRunDeviceControl("lock_screen") { it.lockDeviceScreen() } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f)),
                         modifier = Modifier.weight(1f)
@@ -1179,7 +1557,7 @@ private fun GestureCompanionScreen() {
             SectionCard(title = "Write, Search & Tap by Text") {
                 OutlinedTextField(
                     value = quickActionText,
-                    onValueChange = { quickActionText = it },
+                    onValueChange = onQuickActionTextChange,
                     label = { Text("Text, search query, or button label", fontSize = 12.sp) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -1199,7 +1577,7 @@ private fun GestureCompanionScreen() {
                 ) {
                     OutlinedButton(
                         onClick = {
-                            runWithOptionalDelay("typeText") { it.typeText(quickActionText, submitSearch = false) }
+                            onRunWithOptionalDelay("typeText") { it.typeText(quickActionText, submitSearch = false) }
                         },
                         enabled = automationEnabled && quickActionText.isNotBlank(),
                         border = BorderStroke(1.dp, BorderHairline),
@@ -1207,7 +1585,7 @@ private fun GestureCompanionScreen() {
                     ) { Text("Write", color = TextPrimary) }
                     OutlinedButton(
                         onClick = {
-                            runWithOptionalDelay("search") { it.searchOnScreen(quickActionText) }
+                            onRunWithOptionalDelay("search") { it.searchOnScreen(quickActionText) }
                         },
                         enabled = automationEnabled && quickActionText.isNotBlank(),
                         border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
@@ -1215,7 +1593,7 @@ private fun GestureCompanionScreen() {
                     ) { Text("Search", color = CyanAccent) }
                     OutlinedButton(
                         onClick = {
-                            runWithOptionalDelay("clickText") { it.clickNodeByText(quickActionText) }
+                            onRunWithOptionalDelay("clickText") { it.clickNodeByText(quickActionText) }
                         },
                         enabled = automationEnabled && quickActionText.isNotBlank(),
                         border = BorderStroke(1.dp, PurpleAccent.copy(alpha = 0.6f)),
@@ -1253,7 +1631,7 @@ private fun GestureCompanionScreen() {
                     }
                     Switch(
                         checked = delayBeforeRun,
-                        onCheckedChange = { delayBeforeRun = it },
+                        onCheckedChange = onDelayBeforeRunChange,
                         colors = SwitchDefaults.colors(checkedThumbColor = AmoledBg, checkedTrackColor = CyanAccent)
                     )
                 }
@@ -1266,7 +1644,7 @@ private fun GestureCompanionScreen() {
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = { runWithOptionalDelay("scrollDown") { it.scrollDown() } },
+                        onClick = { onRunWithOptionalDelay("scrollDown") { it.scrollDown() } },
                         enabled = automationEnabled,
                         colors = ButtonDefaults.buttonColors(containerColor = SurfaceSubtle, contentColor = CyanAccent),
                         shape = RoundedCornerShape(12.dp),
@@ -1277,7 +1655,7 @@ private fun GestureCompanionScreen() {
                         Text("Scroll Down")
                     }
                     Button(
-                        onClick = { runWithOptionalDelay("scrollUp") { it.scrollUp() } },
+                        onClick = { onRunWithOptionalDelay("scrollUp") { it.scrollUp() } },
                         enabled = automationEnabled,
                         colors = ButtonDefaults.buttonColors(containerColor = SurfaceSubtle, contentColor = CyanAccent),
                         shape = RoundedCornerShape(12.dp),
@@ -1293,19 +1671,19 @@ private fun GestureCompanionScreen() {
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { runWithOptionalDelay("Back") { it.performBack() } },
+                        onClick = { onRunWithOptionalDelay("Back") { it.performBack() } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Back", color = TextPrimary) }
                     OutlinedButton(
-                        onClick = { runWithOptionalDelay("Home") { it.performHome() } },
+                        onClick = { onRunWithOptionalDelay("Home") { it.performHome() } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
                     ) { Text("Home", color = TextPrimary) }
                     OutlinedButton(
-                        onClick = { runWithOptionalDelay("Recents") { it.performRecents() } },
+                        onClick = { onRunWithOptionalDelay("Recents") { it.performRecents() } },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, BorderHairline),
                         modifier = Modifier.weight(1f)
@@ -1319,8 +1697,8 @@ private fun GestureCompanionScreen() {
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    NumberField("X", tapX, { tapX = it }, Modifier.weight(1f))
-                    NumberField("Y", tapY, { tapY = it }, Modifier.weight(1f))
+                    NumberField("X", tapX, onTapXChange, Modifier.weight(1f))
+                    NumberField("Y", tapY, onTapYChange, Modifier.weight(1f))
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1330,7 +1708,7 @@ private fun GestureCompanionScreen() {
                         onClick = {
                             val x = tapX.toFloatOrNull() ?: return@Button
                             val y = tapY.toFloatOrNull() ?: return@Button
-                            runWithOptionalDelay("tap") { it.tap(x, y) }
+                            onRunWithOptionalDelay("tap") { it.tap(x, y) }
                         },
                         enabled = automationEnabled,
                         colors = ButtonDefaults.buttonColors(containerColor = CyanAccent, contentColor = AmoledBg),
@@ -1345,7 +1723,7 @@ private fun GestureCompanionScreen() {
                         onClick = {
                             val x = tapX.toFloatOrNull() ?: return@OutlinedButton
                             val y = tapY.toFloatOrNull() ?: return@OutlinedButton
-                            runWithOptionalDelay("longPress") { it.longPress(x, y) }
+                            onRunWithOptionalDelay("longPress") { it.longPress(x, y) }
                         },
                         enabled = automationEnabled,
                         border = BorderStroke(1.dp, PurpleAccent.copy(alpha = 0.6f)),
@@ -1363,17 +1741,17 @@ private fun GestureCompanionScreen() {
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    NumberField("Start X", startX, { startX = it }, Modifier.weight(1f))
-                    NumberField("Start Y", startY, { startY = it }, Modifier.weight(1f))
+                    NumberField("Start X", startX, onStartXChange, Modifier.weight(1f))
+                    NumberField("Start Y", startY, onStartYChange, Modifier.weight(1f))
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    NumberField("End X", endX, { endX = it }, Modifier.weight(1f))
-                    NumberField("End Y", endY, { endY = it }, Modifier.weight(1f))
+                    NumberField("End X", endX, onEndXChange, Modifier.weight(1f))
+                    NumberField("End Y", endY, onEndYChange, Modifier.weight(1f))
                 }
-                NumberField("Duration (ms)", durationMs, { durationMs = it }, Modifier.fillMaxWidth())
+                NumberField("Duration (ms)", durationMs, onDurationMsChange, Modifier.fillMaxWidth())
                 Button(
                     onClick = {
                         val sx = startX.toFloatOrNull() ?: return@Button
@@ -1381,7 +1759,7 @@ private fun GestureCompanionScreen() {
                         val ex = endX.toFloatOrNull() ?: return@Button
                         val ey = endY.toFloatOrNull() ?: return@Button
                         val dur = durationMs.toLongOrNull() ?: 350L
-                        runWithOptionalDelay("swipe") { it.swipe(sx, sy, ex, ey, dur) }
+                        onRunWithOptionalDelay("swipe") { it.swipe(sx, sy, ex, ey, dur) }
                     },
                     enabled = automationEnabled,
                     colors = ButtonDefaults.buttonColors(containerColor = PurpleAccent, contentColor = TextPrimary),
@@ -1402,7 +1780,7 @@ private fun GestureCompanionScreen() {
                         .height(84.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(SurfaceSubtle)
-                        .clickable { testPadTaps++ },
+                        .clickable { onIncrementTestPadTaps() },
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1516,20 +1894,383 @@ private fun GestureCompanionScreen() {
                 }
             }
 
-            // 7. Security & Caveats Note
-            SectionCard(title = "Android Security & Caveats") {
+}
+
+private fun destinationIcon(destination: AnkitaDestination): ImageVector = when (destination) {
+    AnkitaDestination.HOME -> Icons.Default.Home
+    AnkitaDestination.CHAT -> Icons.Default.ChatBubbleOutline
+    AnkitaDestination.VOICE -> Icons.Default.Mic
+    AnkitaDestination.RESEARCH -> Icons.Default.Search
+    AnkitaDestination.CONTROL -> Icons.Default.Tune
+}
+
+@Composable
+private fun AnkitaTabletNavigationRail(
+    selectedDestination: AnkitaDestination,
+    onSelect: (AnkitaDestination) -> Unit
+) {
+    NavigationRail(
+        containerColor = SurfaceCard,
+        contentColor = TextPrimary
+    ) {
+        Spacer(Modifier.height(12.dp))
+        AnkitaDestination.primaryDestinations.forEach { dest ->
+            val selected = selectedDestination == dest
+            NavigationRailItem(
+                selected = selected,
+                onClick = { onSelect(dest) },
+                icon = {
+                    Icon(
+                        imageVector = destinationIcon(dest),
+                        contentDescription = dest.label
+                    )
+                },
+                label = {
+                    Text(
+                        text = dest.label,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                colors = NavigationRailItemDefaults.colors(
+                    selectedIconColor = AmoledBg,
+                    selectedTextColor = CyanAccent,
+                    indicatorColor = CyanAccent,
+                    unselectedIconColor = TextSecondary,
+                    unselectedTextColor = TextSecondary
+                )
+            )
+        }
+    }
+}
+
+@Composable
+private fun AnkitaCompactBottomBar(
+    selectedDestination: AnkitaDestination,
+    onSelect: (AnkitaDestination) -> Unit
+) {
+    NavigationBar(
+        containerColor = SurfaceCard,
+        contentColor = TextPrimary
+    ) {
+        AnkitaDestination.primaryDestinations.forEach { dest ->
+            val selected = selectedDestination == dest
+            NavigationBarItem(
+                selected = selected,
+                onClick = { onSelect(dest) },
+                icon = {
+                    Icon(
+                        imageVector = destinationIcon(dest),
+                        contentDescription = dest.label
+                    )
+                },
+                label = {
+                    Text(
+                        text = dest.label,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = AmoledBg,
+                    selectedTextColor = CyanAccent,
+                    indicatorColor = CyanAccent,
+                    unselectedIconColor = TextSecondary,
+                    unselectedTextColor = TextSecondary
+                )
+            )
+        }
+    }
+}
+
+@Composable
+private fun AnkitaGlobalHeaderBar(
+    isTabletWide: Boolean,
+    navState: AnkitaNavigationState,
+    appVersion: String,
+    controlState: AutomationControlSnapshot,
+    onTogglePause: () -> Unit,
+    onEmergencyStop: () -> Unit,
+    onResumeFromEmergencyStop: () -> Unit,
+    onSelectControlSection: (ControlSection) -> Unit
+) {
+    var overflowExpanded by remember { mutableStateOf(false) }
+    val safetyLabel = AnkitaLayoutPolicy.safetyBadgeLabel(controlState)
+    val safetyColor = when {
+        controlState.emergencyStopped -> AnkitaColors.Red
+        controlState.paused -> WarnAmber
+        else -> SuccessGreen
+    }
+    val subtitleText = if (navState.selectedDestination == AnkitaDestination.CONTROL) {
+        "${navState.selectedDestination.subtitle} · ${navState.selectedControlSection.label}"
+    } else {
+        navState.selectedDestination.subtitle
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(SurfaceCard)
+            .padding(horizontal = if (isTabletWide) 24.dp else 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "ANKITA AI",
+                        fontSize = if (isTabletWide) 20.sp else 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(safetyColor.copy(alpha = 0.16f))
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = safetyLabel,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = safetyColor,
+                            maxLines = 1
+                        )
+                    }
+                }
                 Text(
-                    text = "• Manual consent required: Android never allows apps to enable an AccessibilityService silently.\n" +
-                        "• Android 13+ sideloading: If the toggle is greyed out as \"Restricted setting\", open App Info → ⋮ → Allow restricted settings.\n" +
-                        "• Restricted surfaces: Gestures cannot interact with lock screens, FLAG_SECURE banking/password windows, permission dialogs, or protected SystemUI areas.\n" +
-                        "• Overlays & conflicts: System overlays or active touch interactions can cause onCancelled().",
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                    color = TextSecondary
+                    text = subtitleText,
+                    fontSize = 11.sp,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
-            Spacer(Modifier.height(12.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SurfaceSubtle)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "v$appVersion",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = CyanAccent
+                    )
+                }
+                if (!isTabletWide) {
+                    Box {
+                        IconButton(onClick = { overflowExpanded = true }) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Control sections",
+                                tint = TextPrimary
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = overflowExpanded,
+                            onDismissRequest = { overflowExpanded = false },
+                            containerColor = SurfaceCard
+                        ) {
+                            ControlSection.entries.forEach { section ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = section.label,
+                                            color = if (navState.selectedDestination == AnkitaDestination.CONTROL &&
+                                                navState.selectedControlSection == section
+                                            ) CyanAccent else TextPrimary,
+                                            fontSize = 13.sp
+                                        )
+                                    },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onSelectControlSection(section)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Persistent global safety controls reachable across every destination
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (controlState.emergencyStopped) {
+                Button(
+                    onClick = onResumeFromEmergencyStop,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SuccessGreen,
+                        contentColor = AmoledBg
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Resume from Stop", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onTogglePause,
+                    border = BorderStroke(1.dp, if (controlState.paused) SuccessGreen.copy(alpha = 0.7f) else WarnAmber.copy(alpha = 0.7f)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = if (controlState.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = null,
+                        tint = if (controlState.paused) SuccessGreen else WarnAmber,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (controlState.paused) "Resume Automation" else "Pause All",
+                        color = if (controlState.paused) SuccessGreen else WarnAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+                Button(
+                    onClick = onEmergencyStop,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AnkitaColors.Red,
+                        contentColor = TextPrimary
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Emergency Stop", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControlSectionSelector(
+    selected: ControlSection,
+    onSelect: (ControlSection) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        ControlSection.entries.forEach { section ->
+            val active = selected == section
+            if (active) {
+                Button(
+                    onClick = { onSelect(section) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CyanAccent,
+                        contentColor = AmoledBg
+                    ),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(section.label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            } else {
+                OutlinedButton(
+                    onClick = { onSelect(section) },
+                    border = BorderStroke(1.dp, BorderHairline),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(section.label, color = TextSecondary, fontSize = 12.sp, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaceholderFeatureCard(
+    title: String,
+    badge: String,
+    description: String,
+    details: List<String> = emptyList(),
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null
+) {
+    SectionCard(
+        title = title,
+        trailing = {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(PurpleAccent.copy(alpha = 0.16f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = badge,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PurpleAccent
+                )
+            }
+        }
+    ) {
+        Text(
+            text = description,
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            color = TextSecondary
+        )
+        if (details.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SurfaceSubtle)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                details.forEach { line ->
+                    Text(
+                        text = "• $line",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextPrimary
+                    )
+                }
+            }
+        }
+        if (actionLabel != null && onAction != null) {
+            OutlinedButton(
+                onClick = onAction,
+                border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(actionLabel, color = CyanAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }

@@ -2,6 +2,7 @@
   "appId": "com.ankita.studentaiassistant",
   "appName": "ANKITA Student AI Assistant",
   "webDir": "../dist",
+  "backgroundColor": "#05070D",
   "server": {
     "androidScheme": "https"
   }

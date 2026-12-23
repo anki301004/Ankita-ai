@@ -90,6 +90,33 @@ jobs:
           }
           echo "Generated Capacitor Android project with applicationId com.ankita.studentaiassistant"
 
+      - name: Apply ANKITA launcher icons, dark bars, and permissions bridge
+        working-directory: student-ai-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f android-overlay/AndroidManifest.xml
+          test -f android-overlay/java/com/ankita/studentaiassistant/MainActivity.java
+          test -f android-overlay/java/com/ankita/studentaiassistant/AnkitaPermissionsPlugin.java
+          test -f android-overlay/res/values/styles.xml
+          test -d android-resources/res/mipmap-xxxhdpi
+
+          cp android-overlay/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/java/com/ankita/studentaiassistant
+          cp android-overlay/java/com/ankita/studentaiassistant/MainActivity.java \
+             android/app/src/main/java/com/ankita/studentaiassistant/MainActivity.java
+          cp android-overlay/java/com/ankita/studentaiassistant/AnkitaPermissionsPlugin.java \
+             android/app/src/main/java/com/ankita/studentaiassistant/AnkitaPermissionsPlugin.java
+          cp android-overlay/res/values/styles.xml android/app/src/main/res/values/styles.xml
+
+          cp -r android-resources/res/* android/app/src/main/res/
+          rm -f android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml
+
+          grep -q 'android.permission.RECORD_AUDIO' android/app/src/main/AndroidManifest.xml
+          grep -q 'android.permission.CAMERA' android/app/src/main/AndroidManifest.xml
+          grep -q 'android.permission.POST_NOTIFICATIONS' android/app/src/main/AndroidManifest.xml
+          echo "Applied ANKITA adaptive launcher icons, dark system bar theme, manifest permissions, and AnkitaPermissionsPlugin"
+
       - name: Build Debug APK with Gradle
         working-directory: student-ai-android/android
         shell: bash
@@ -136,6 +163,20 @@ jobs:
             echo "::error::Unexpected APK application label — expected 'ANKITA Student AI Assistant'"
             exit 1
           fi
+
+          PERMS="$("$AAPT2" dump permissions "$OUT_APK")"
+          echo "$PERMS"
+          for req_perm in \
+            "android.permission.INTERNET" \
+            "android.permission.RECORD_AUDIO" \
+            "android.permission.MODIFY_AUDIO_SETTINGS" \
+            "android.permission.CAMERA" \
+            "android.permission.POST_NOTIFICATIONS"; do
+            if ! grep -q "$req_perm" <<< "$PERMS"; then
+              echo "::error::APK missing required permission: $req_perm"
+              exit 1
+            fi
+          done
 
           "$APKSIGNER" verify --verbose "$OUT_APK"
 

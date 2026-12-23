@@ -1,6 +1,7 @@
 package com.ankita.companion
 
 import android.Manifest
+import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -95,7 +96,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ankita.companion.ui.AnkitaApiClientHolder
+import com.ankita.companion.ui.AnkitaChatControllerHolder
+import com.ankita.companion.ui.AnkitaChatScreen
 import com.ankita.companion.ui.AnkitaColors
 import com.ankita.companion.ui.AnkitaDestination
 import com.ankita.companion.ui.AnkitaHealthStatePolicy
@@ -107,10 +111,16 @@ import com.ankita.companion.ui.AnkitaShellStatus
 import com.ankita.companion.ui.AnkitaTheme
 import com.ankita.companion.ui.BackendHealthUiState
 import com.ankita.companion.ui.ControlSection
+import com.ankita.companion.ui.RevokeExecutionOutcome
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -133,6 +143,172 @@ private val WarnAmber = AnkitaColors.Amber
 private object BridgeClientHolder {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val client = CompanionBridgeClient(scope)
+}
+
+private enum class RevokePhase {
+    IDLE,
+    IN_PROGRESS,
+    COMPLETED,
+    FAILED
+}
+
+private data class RevokeUiSnapshot(
+    val phase: RevokePhase = RevokePhase.IDLE,
+    val revision: Long = 0L,
+    val credsCleared: Boolean = false,
+    val chatCleared: Boolean = false,
+    val message: String? = null
+)
+
+/**
+ * Process-scoped coordinator so asynchronous Revoke Phase 2 survives Activity recreation,
+ * tablet rotation, and split-screen resizing (cannot guarantee completion after OS process kill).
+ *
+ * Reuses [AnkitaChatControllerHolder]'s single authoritative shared revoke gate and holds
+ * zero Activity Context references.
+ */
+private object RevokeCoordinator {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val inFlight = AtomicBoolean(false)
+    private val _state = MutableStateFlow(RevokeUiSnapshot())
+    val state: StateFlow<RevokeUiSnapshot> = _state.asStateFlow()
+
+    private fun redactOrFallback(raw: String?, fallback: String): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return fallback
+        return AnkitaApiPolicy.redactErrorMessage(trimmed).ifBlank { fallback }
+    }
+
+    /**
+     * Executes synchronous Phase 1 cleanup on Main and launches fail-closed Phase 2 cleanup
+     * on the process-scoped coroutine. Returns `false` if a revoke is already in flight.
+     */
+    fun launchRevoke(context: Context, onPhase1Main: () -> Unit): Boolean {
+        if (!inFlight.compareAndSet(false, true)) {
+            GestureAccessibilityService.emitLog("⚠ Data reset is already in progress")
+            return false
+        }
+
+        val appContext = context.applicationContext
+        val nextRev = _state.value.revision + 1L
+        _state.value = RevokeUiSnapshot(
+            phase = RevokePhase.IN_PROGRESS,
+            revision = nextRev,
+            credsCleared = false,
+            chatCleared = false,
+            message = "Revoking credentials and clearing local data..."
+        )
+
+        // Phase 1 (Main, synchronous, non-blocking): immediately close the shared fail-closed
+        // revoke gate and clear active sessions/buffers/logs before launching Phase 2.
+        onPhase1Main()
+
+        scope.launch {
+            try {
+                // Step 1: Revoke & clear pairing credentials off-main. Guarded so an unexpected
+                // exception never skips the required encrypted chat-history clearing attempt.
+                var credsExceptionMsg: String? = null
+                val revokeResult = try {
+                    withContext(Dispatchers.IO) {
+                        SecureDeviceStore.revokeAndClear(appContext)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    credsExceptionMsg = redactOrFallback(t.message, "unexpected credential store error")
+                    null
+                }
+                val credsCleared = revokeResult?.ok == true
+
+                // Step 2: Drain in-flight chat writes and clear persistent encrypted history under
+                // the single authoritative shared revoke gate in AnkitaChatControllerHolder.
+                val chatOutcome = try {
+                    AnkitaChatControllerHolder.executeRevoke {
+                        ChatHistoryStore.clearAll(appContext)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    RevokeExecutionOutcome.Failed<Boolean>(
+                        error = t,
+                        gateState = AnkitaChatControllerHolder.revokeGateState()
+                    )
+                }
+
+                if (chatOutcome is RevokeExecutionOutcome.Superseded) {
+                    val msg = "Data reset was superseded — retry required to confirm completion."
+                    _state.value = RevokeUiSnapshot(
+                        phase = RevokePhase.FAILED,
+                        revision = nextRev,
+                        credsCleared = credsCleared,
+                        chatCleared = false,
+                        message = msg
+                    )
+                    GestureAccessibilityService.emitLog("⚠ [PARTIAL_REVOKE] $msg")
+                    return@launch
+                }
+
+                val chatCleared = chatOutcome is RevokeExecutionOutcome.Completed &&
+                    chatOutcome.historyCleared &&
+                    chatOutcome.gateReopened
+
+                if (credsCleared && chatCleared) {
+                    _state.value = RevokeUiSnapshot(
+                        phase = RevokePhase.COMPLETED,
+                        revision = nextRev,
+                        credsCleared = true,
+                        chatCleared = true,
+                        message = "Connection revoked and local data cleared"
+                    )
+                    GestureAccessibilityService.emitLog("⚠ Connection revoked and local data cleared")
+                } else {
+                    val failures = buildList {
+                        if (!credsCleared) {
+                            val detail = credsExceptionMsg ?: redactOrFallback(
+                                revokeResult?.errorMessage,
+                                "unexpected credential store error"
+                            )
+                            add("Credential revoke failed ($detail)")
+                        }
+                        if (!chatCleared) {
+                            val chatDetail = when (chatOutcome) {
+                                is RevokeExecutionOutcome.Failed -> redactOrFallback(
+                                    chatOutcome.error.message,
+                                    "unexpected chat store error"
+                                )
+                                else -> "chat history could not be cleared"
+                            }
+                            add("Chat history reset failed ($chatDetail)")
+                        }
+                    }
+                    val message = "${failures.joinToString("; ")} — retry required."
+                    _state.value = RevokeUiSnapshot(
+                        phase = RevokePhase.FAILED,
+                        revision = nextRev,
+                        credsCleared = credsCleared,
+                        chatCleared = chatCleared,
+                        message = message
+                    )
+                    GestureAccessibilityService.emitLog("⚠ [PARTIAL_REVOKE] $message")
+                }
+            } finally {
+                inFlight.set(false)
+            }
+        }
+        return true
+    }
+
+    /**
+     * Marks a completed revoke snapshot as applied so rotating after subsequent re-pairing
+     * never overwrites newly saved in-memory credentials. Failed snapshots remain sticky
+     * until a subsequent revoke attempt replaces them.
+     */
+    fun acknowledgeCompleted(revision: Long) {
+        val current = _state.value
+        if (current.revision == revision && current.phase == RevokePhase.COMPLETED) {
+            _state.value = RevokeUiSnapshot(revision = current.revision)
+        }
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -235,6 +411,10 @@ private fun GestureCompanionScreen() {
     var deviceHealth by remember(context) { mutableStateOf(DeviceHealthProvider.readSnapshot(context)) }
 
     val apiClient = remember(context) { AnkitaApiClientHolder.get(context) }
+    val chatController = remember(context) { AnkitaChatControllerHolder.get(context) }
+    val chatUiState by chatController.uiState.collectAsStateWithLifecycle()
+    val chatPersistenceNotice by chatController.persistenceNotice.collectAsStateWithLifecycle()
+    val revokeSnapshot by RevokeCoordinator.state.collectAsStateWithLifecycle()
     var navState by remember { mutableStateOf(AnkitaNavigationState()) }
     var savedSessionCount by remember { mutableIntStateOf(0) }
     var remoteBridgeFeedback by remember { mutableStateOf<String?>(null) }
@@ -320,20 +500,63 @@ private fun GestureCompanionScreen() {
         )
     }
 
+    LaunchedEffect(shellStatus.healthState, chatController) {
+        chatController.refreshHealthState(shellStatus.healthState)
+    }
+
+    LaunchedEffect(chatUiState.sessions.size, chatUiState.historyLoaded) {
+        if (chatUiState.historyLoaded) {
+            savedSessionCount = chatUiState.sessions.size
+        }
+    }
+
     LaunchedEffect(navState.selectedDestination, navState.selectedControlSection) {
         scrollState.scrollTo(0)
     }
 
-    LaunchedEffect(isResumed, storedCreds.deviceId) {
+    LaunchedEffect(isResumed, storedCreds.deviceId, chatController) {
         if (isResumed) {
-            val count = withContext(Dispatchers.IO) {
-                try {
-                    ChatHistoryStore.listSessions(context).size
-                } catch (_: Exception) {
-                    0
-                }
+            chatController.loadHistory()
+        }
+    }
+
+    LaunchedEffect(revokeSnapshot.revision, revokeSnapshot.phase) {
+        when (revokeSnapshot.phase) {
+            RevokePhase.IDLE -> Unit
+            RevokePhase.IN_PROGRESS -> {
+                pairingNotice = revokeSnapshot.message
+                pairingError = null
             }
-            savedSessionCount = count
+            RevokePhase.COMPLETED -> {
+                savedSessionCount = 0
+                storedCreds = PairingCredentialUtils.emptyRevokedState(SecureDeviceStore.getEncryptionStatus())
+                pairingError = null
+                pairingNotice = null
+                bridgeUrl = "https://"
+                bridgePairCode = ""
+                deviceHealth = DeviceHealthProvider.readSnapshot(context)
+                RevokeCoordinator.acknowledgeCompleted(revokeSnapshot.revision)
+            }
+            RevokePhase.FAILED -> {
+                val safeMessage = revokeSnapshot.message ?: "Partial revoke failure — retry required."
+                if (revokeSnapshot.chatCleared) {
+                    savedSessionCount = 0
+                }
+                if (revokeSnapshot.credsCleared) {
+                    // Credentials are already wiped on disk: never leave stale credentials in memory/UI.
+                    storedCreds = PairingCredentialUtils.emptyRevokedState(safeMessage)
+                    bridgeUrl = "https://"
+                    bridgePairCode = ""
+                } else {
+                    storedCreds = storedCreds.copy(
+                        encryptedAtRest = false,
+                        encryptionStatus = safeMessage
+                    )
+                }
+                pairingNotice = null
+                pairingError = safeMessage
+                deviceHealth = DeviceHealthProvider.readSnapshot(context)
+            }
         }
     }
 
@@ -414,7 +637,7 @@ private fun GestureCompanionScreen() {
 
     fun triggerEmergencyStopAll() {
         AutomationControlState.triggerEmergencyStop("Emergency Stop activated by user")
-        AnkitaApiClientHolder.cancelActive()
+        AnkitaChatControllerHolder.cancelForEmergencyStop()
         WakeWordService.forceStopForEmergencyStop(context)
         bridgeClient.stop(silent = false)
         val cancelled = ActionConfirmationManager.cancelAll("Cancelled by Emergency Stop")
@@ -432,39 +655,18 @@ private fun GestureCompanionScreen() {
     }
 
     fun revokeAndClearAll() {
-        AnkitaApiClientHolder.clearAdminSession()
-        AnkitaApiClientHolder.cancelActive()
-        WakeWordService.clearVoiceBuffersForRevoke(context)
-        bridgeClient.revoke()
-        ActionConfirmationManager.cancelAll("Cancelled on connection revoke")
-        val revokeResult = SecureDeviceStore.revokeAndClear(context)
-        val chatCleared = ChatHistoryStore.clearAll(context)
-        AutomationHistoryManager.clear()
-        GestureAccessibilityService.clearLogs()
-        AutomationControlState.resetForRevoke()
-        if (chatCleared) {
-            savedSessionCount = 0
+        RevokeCoordinator.launchRevoke(context) {
+            // Phase 1 (Main, synchronous, non-blocking): immediately close shared fail-closed
+            // revoke gate and cancel active sessions/buffers/logs before async IO clearing starts.
+            AnkitaApiClientHolder.clearAdminSession()
+            AnkitaChatControllerHolder.resetForRevoke()
+            WakeWordService.clearVoiceBuffersForRevoke(context)
+            bridgeClient.revoke()
+            ActionConfirmationManager.cancelAll("Cancelled on connection revoke")
+            AutomationHistoryManager.clear()
+            GestureAccessibilityService.clearLogs()
+            AutomationControlState.resetForRevoke()
         }
-        if (revokeResult.ok && chatCleared) {
-            storedCreds = PairingCredentialUtils.emptyRevokedState(SecureDeviceStore.getEncryptionStatus())
-            pairingError = null
-            pairingNotice = null
-            bridgeUrl = "https://"
-            bridgePairCode = ""
-            GestureAccessibilityService.emitLog("⚠ Connection revoked and local data cleared")
-        } else {
-            val message = when {
-                !revokeResult.ok -> revokeResult.errorMessage ?: "Partial revoke failure — retry required."
-                else -> "Chat history could not be cleared — retry required."
-            }
-            storedCreds = storedCreds.copy(
-                encryptedAtRest = false,
-                encryptionStatus = message
-            )
-            pairingError = message
-            GestureAccessibilityService.emitLog("⚠ [PARTIAL_REVOKE] $message")
-        }
-        deviceHealth = DeviceHealthProvider.readSnapshot(context)
     }
 
     fun runDeviceControl(actionLabel: String, block: (GestureAccessibilityService) -> Unit) {
@@ -564,60 +766,105 @@ private fun GestureCompanionScreen() {
                     )
                     HorizontalDivider(color = AnkitaColors.Teal.copy(alpha = 0.55f))
 
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .verticalScroll(scrollState)
-                            .padding(
-                                horizontal = if (isTabletWide) 24.dp else 16.dp,
-                                vertical = 16.dp
-                            ),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        // Visible Microphone / Capture / Safety Banner across all destinations
-                        LiveActivityIndicatorBanner(
-                            controlState = controlState,
-                            liveVoice = liveVoice,
-                            wakeRunning = wakeRunning
-                        )
-
-                        // Surface pending confirmations anywhere so safety approvals are never missed
-                        if (pendingConfirmations.isNotEmpty() &&
-                            !(navState.selectedDestination == AnkitaDestination.CONTROL &&
-                                navState.selectedControlSection == ControlSection.COMPANION)
+                    // Visible Microphone / Capture / Safety Banner across all destinations
+                    val showLiveBanner = controlState.emergencyStopped ||
+                        controlState.paused ||
+                        (liveVoice.sessionActive && !liveVoice.muted && !liveVoice.paused) ||
+                        wakeRunning ||
+                        liveVoice.overlayVisible
+                    val showPendingBanner = pendingConfirmations.isNotEmpty() &&
+                        !(navState.selectedDestination == AnkitaDestination.CONTROL &&
+                            navState.selectedControlSection == ControlSection.COMPANION)
+                    if (showLiveBanner || showPendingBanner) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    horizontal = if (isTabletWide) 24.dp else 16.dp,
+                                    vertical = 8.dp
+                                ),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = SurfaceCard),
-                                border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.7f)),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                            LiveActivityIndicatorBanner(
+                                controlState = controlState,
+                                liveVoice = liveVoice,
+                                wakeRunning = wakeRunning
+                            )
+
+                            // Surface pending confirmations anywhere so safety approvals are never missed
+                            if (showPendingBanner) {
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = SurfaceCard),
+                                    border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.7f)),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text(
-                                        text = "${pendingConfirmations.size} action confirmation(s) pending",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = WarnAmber,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    OutlinedButton(
-                                        onClick = { navState = navState.navigateToControl(ControlSection.COMPANION) },
-                                        border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.7f)),
-                                        shape = RoundedCornerShape(10.dp)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Text("Review", color = WarnAmber, fontSize = 11.sp)
+                                        Text(
+                                            text = "${pendingConfirmations.size} action confirmation(s) pending",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = WarnAmber,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedButton(
+                                            onClick = { navState = navState.navigateToControl(ControlSection.COMPANION) },
+                                            border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.7f)),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Text("Review", color = WarnAmber, fontSize = 11.sp)
+                                        }
                                     }
                                 }
                             }
                         }
+                    }
 
+                    if (navState.selectedDestination == AnkitaDestination.CHAT) {
+                        // Dedicated bounded viewport so LazyColumn + pinned composer avoid verticalScroll nesting.
+                        AnkitaChatScreen(
+                            state = chatUiState,
+                            persistenceNotice = chatPersistenceNotice,
+                            controlState = controlState,
+                            defaultProviderName = shellStatus.activeProviderName,
+                            configuredServerHost = configuredServerHost,
+                            isTabletWide = isTabletWide,
+                            onDraftChange = { chatController.updateDraft(it) },
+                            onSend = { chatController.sendMessage() },
+                            onSendPrompt = { prompt, style -> chatController.sendPrompt(prompt, style) },
+                            onStopGeneration = { chatController.stopGeneration() },
+                            onRetryLastError = { chatController.retryLastError() },
+                            onClearError = { chatController.clearError() },
+                            onResponseStyleChange = { chatController.setResponseStyle(it) },
+                            onLiveWebSearchChange = { chatController.setLiveWebSearch(it) },
+                            onLowDataModeChange = { chatController.setLowDataMode(it) },
+                            onNewChat = { chatController.startNewChat() },
+                            onSelectSession = { chatController.selectSession(it) },
+                            onDeleteSession = { chatController.deleteSession(it) },
+                            onShowHistoryOnCompactChange = { chatController.setShowHistoryPaneOnCompact(it) },
+                            onOpenApiSettings = { navState = navState.navigateToControl(ControlSection.API_SETTINGS) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(scrollState)
+                                .padding(
+                                    horizontal = if (isTabletWide) 24.dp else 16.dp,
+                                    vertical = 16.dp
+                                ),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
                         when (navState.selectedDestination) {
                             AnkitaDestination.HOME -> {
                                 // Phase 1 Security Center + Device Health (side-by-side on tablets)
@@ -787,20 +1034,7 @@ private fun GestureCompanionScreen() {
             }
                             }
 
-                            AnkitaDestination.CHAT -> {
-                                PlaceholderFeatureCard(
-                                    title = "AI Chat & Encrypted History",
-                                    badge = "Phase C2",
-                                    description = "Streaming SSE chat with citation sources, conversation list, and Android Keystore AES-256-GCM persistence is scheduled for Phase C2. AnkitaApiClient.streamChat() and ChatHistoryStore are already wired underneath.",
-                                    details = listOf(
-                                        "Saved encrypted sessions: ${shellStatus.savedSessionCount}",
-                                        "HTTPS backend: ${configuredServerHost ?: "Configure in Control → API Settings"}",
-                                        "Safety policy: ${if (AnkitaLayoutPolicy.canUseAiChat(controlState)) "AI chat allowed (${AnkitaLayoutPolicy.safetyBadgeLabel(controlState)})" else "Blocked by Emergency Stop"}"
-                                    ),
-                                    actionLabel = "Configure Server URL",
-                                    onAction = { navState = navState.navigateToControl(ControlSection.API_SETTINGS) }
-                                )
-                            }
+                            AnkitaDestination.CHAT -> Unit // Rendered in dedicated bounded viewport above
 
                             AnkitaDestination.VOICE -> {
             // Voice & Wake Word ("Hey ANKITA") Honest Local Standby Card
@@ -1503,6 +1737,7 @@ private fun GestureCompanionScreen() {
                         }
 
                         Spacer(Modifier.height(12.dp))
+                        }
                     }
                 }
             }

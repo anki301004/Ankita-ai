@@ -3,6 +3,7 @@ package com.ankita.companion
 import android.app.Application
 import android.content.Context
 import com.ankita.companion.ui.AnkitaApiClientHolder
+import com.ankita.companion.ui.AnkitaChatControllerHolder
 
 /**
  * Process-scoped Application host for the unified ANKITA AI Android app (`:app`).
@@ -27,6 +28,7 @@ class AnkitaApplication : Application() {
             VoiceControlHostRegistry.unregister(token)
             voiceHostToken = -1L
         }
+        AnkitaChatControllerHolder.shutdown()
         AnkitaApiClientHolder.shutdown()
         super.onTerminate()
     }

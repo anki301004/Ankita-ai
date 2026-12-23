@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AnkitaGestureCompanion" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/ankita_bg_amoled</item>
+        <item name="android:statusBarColor">@color/ankita_bg_amoled</item>
+        <item name="android:navigationBarColor">@color/ankita_bg_amoled</item>
+    </style>
+</resources>

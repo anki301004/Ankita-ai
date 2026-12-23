@@ -1,0 +1,93 @@
+# ANKITA AI — Phase D5.1 Option B Export Verification Manifest
+# Created (UTC): 2026-12-23T14:24:22Z
+# Repository: anki301004/Ankita-ai
+# Target Branch: feature/ankita-option-b-ci
+# Base Commit SHA: 98433de164f917bc34c038307fbcc184d5980928
+# Archive File: ANKITA-Option-B-Phase-D5-Export.zip
+# Archive SHA-256: e5494e7e1d83e04bef8ec2e7894094ca272c8f5161c24edb87e67b250c470bfd
+# Archive Size (bytes): 694134
+# Total File Count: 79
+# Total Uncompressed Bytes: 1621155
+# Android Files: 78 (1610913 bytes)
+# Workflow Files: 1 (10242 bytes)
+# Note: Standard sha256sum format below. Extract ZIP to repo root, then run: sha256sum -c ANKITA-Option-B-Phase-D5-SHA256.txt
+
+c57811697efd7d3a0eaa0a66cf9a404b2d491e39ce325e1ab326adb114af693e  .github/workflows/build-android-option-b.yml
+09ac2b05a449018b518e4ae34548a01599d0fc8a9785f08ee832a8c536949a01  android/app/build.gradle.kts
+8bc0c87c6a05488c501d4ca8e2697bacbbdb7b5f153a227fb1aece9ab37c7691  android/app/proguard-rules.pro
+75bf40b35d8cd2565794ccd898d195efac35c4130e9cb5455d9be6632fa41bd3  android/app/src/main/AndroidManifest.xml
+6f5f44d2880f99f85c6ff8dd6d171aaba984117e565420236902d3534e0f3cab  android/app/src/main/java/com/ankita/companion/AnkitaApiClient.kt
+98e628398ff9faefbae7f31bc9e855c19ed6815ee10faaba738a22bf29fa514b  android/app/src/main/java/com/ankita/companion/AnkitaApplication.kt
+6070e1a1924926dc0964ce912faca03e9f82678225556ef8ecc512d933c0e5c5  android/app/src/main/java/com/ankita/companion/AnkitaVoiceAiClient.kt
+eba2192f285641745079c1651dd8a9337f608b06f1745cd081f2472ddcffbee4  android/app/src/main/java/com/ankita/companion/AudioFocusController.kt
+a606117441aeeb5ee95e6dc794b43b9b1c82ff256a6b8fc6a5f7b3e53da92d1f  android/app/src/main/java/com/ankita/companion/ChatHistoryStore.kt
+884b33c47984f305b13a7408f44f86564016e0acb665ba6107cedc11adabd777  android/app/src/main/java/com/ankita/companion/CloudTtsClient.kt
+5720134d606cfc6671331e72e6204719ef6247aa0d9563ab0d07525c6ed880fa  android/app/src/main/java/com/ankita/companion/CompanionUiComponents.kt
+577c896bf81ebaf6dc40ffc3340071c73deb7ac401d6ea39b8b8ecda78f41cbf  android/app/src/main/java/com/ankita/companion/DeviceCommandRouter.kt
+036f9038a4e4930b4b66e650760013d4a7ebb618e2117db0611d3b3cf6faa129  android/app/src/main/java/com/ankita/companion/FloatingVoiceOverlayController.kt
+b7cee679d7f562b82888306243305db0e625a32af6a95c542dd2b74f5b57d823  android/app/src/main/java/com/ankita/companion/MainActivity.kt
+d5f41790dec2a29d70dd2865d56a3cb4422cbb4b26f3f171538dc95c676f7ed5  android/app/src/main/java/com/ankita/companion/SpeechRecognitionManager.kt
+73547340caa0907b5c4ef97bdfb9ba457c326f37905feb771cdc4fcad366e8ea  android/app/src/main/java/com/ankita/companion/TextToSpeechManager.kt
+b927b50a3d9d1c0e254cc974f68bfb40600b3affd55daa67bb999df66756c8e9  android/app/src/main/java/com/ankita/companion/TtsProviderRouter.kt
+af25dac49d0b69fadabb245eb919e1e8f9a1760169487c86249cb83e4a4e962f  android/app/src/main/java/com/ankita/companion/VoiceLoopController.kt
+227d7655c2ffeacac2675d4e3f094c5be59e5e73d7e4cbfb73059dba55b3979b  android/app/src/main/java/com/ankita/companion/VoiceOverlayState.kt
+2a40c62778bdc43f75cd4ae6ec47f7d9fd0b9aa9b7df85ecfbda506ecbfb8aa3  android/app/src/main/java/com/ankita/companion/VoicePreferences.kt
+06293788593613202eed801d84d30dd39e0ff95b214d4a2cd775929105f3799a  android/app/src/main/java/com/ankita/companion/VoiceSessionManager.kt
+9d0be16a92c57d71698f989ea94506730e8d455d869a1c27ed193d7682bdbf6b  android/app/src/main/java/com/ankita/companion/VoiceSettingsComponents.kt
+0483891f98336f983c032d03724f8d89fa413fea509b281bc1daad4f70799f08  android/app/src/main/java/com/ankita/companion/VoiceTurnPolicy.kt
+bedaaaf9c35cafdb96bbbaf3ba357fff906bd27e2392a99eed5f5e049b92c2c9  android/app/src/main/java/com/ankita/companion/WakeWordEngine.kt
+9968e43c7e164087c451cd0553388a20ed821c65a5bacf9759d846d10fdf9f44  android/app/src/main/java/com/ankita/companion/WakeWordService.kt
+eb52d0deff8c8c6003c88e3eb9a46d929f61207d8101e5292a97c2c1290e638b  android/app/src/main/java/com/ankita/companion/ui/AnkitaAppState.kt
+b048976bbf54fc688179f4e7dc2ba18c6a8bcb43b0d6c646ef9c88c7af34d8df  android/app/src/main/java/com/ankita/companion/ui/AnkitaChatController.kt
+5ff3fa7c65a8c6b0e084ed82cd2ffaf6e6bc0b235fbd06c9a66e972c59e68020  android/app/src/main/java/com/ankita/companion/ui/AnkitaChatState.kt
+a3bb74d5f91b727a6b47004bd36805512d3fbc9e2191082dc216eb3b61e8a3be  android/app/src/main/java/com/ankita/companion/ui/AnkitaOrb.kt
+f7a053997789fbd5f4e62fa9bb0bcfd344b82d5692605929c13e6f8d5eb0d72c  android/app/src/main/java/com/ankita/companion/ui/AnkitaTheme.kt
+17023c4a1190ba695b1d45f77b3bd2983e4c208633165f6903cf11fffde269de  android/app/src/main/res/drawable-nodpi/ankita_logo_mark.png
+ae669224d151224cbd3b12007db7cd7a7b723665ee4b32ead00c0e486b4db84a  android/app/src/main/res/drawable-nodpi/ic_launcher_background.png
+d9b362ac364241a94ba65246f070f089ec08f7f9aa2d73818caf3aa53110ec25  android/app/src/main/res/drawable-nodpi/ic_launcher_foreground.png
+dd50f740f650be0556be20c0a34383122b68fa225e5ad49227c82d5e53257b55  android/app/src/main/res/drawable/ic_launcher_monochrome.xml
+ada31da9e23f4520f3753e71ca23799a107431473daa3774b6cecac26847260c  android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+ada31da9e23f4520f3753e71ca23799a107431473daa3774b6cecac26847260c  android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+7af9c3b29267693f363146ea0db9c680a683a79f5ce4956733ded6355265f0b4  android/app/src/main/res/mipmap-hdpi/ic_launcher.png
+4da77eebef4d2e56df2425af5e4d2d6058018b50056603ca508440f96b73615f  android/app/src/main/res/mipmap-hdpi/ic_launcher_round.png
+3015ff4ff7468e97dac5ada655ef87999b12c04d830779217b3434c77c76d9dd  android/app/src/main/res/mipmap-mdpi/ic_launcher.png
+ba92b3865c8f363caf714ec9e78c698efdc9a3e7f95ed50b945ea3a4df5eb518  android/app/src/main/res/mipmap-mdpi/ic_launcher_round.png
+0881c9381a6e7b593a07bcd57e8546e14051eb88646cf7578584144cb58a1d9f  android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
+679ff75bdce59038f1edf828fae58181405f577bdcf30c61f3a1ea3c59da8c4c  android/app/src/main/res/mipmap-xhdpi/ic_launcher_round.png
+6c9aedca55a5b12193c52e8c9f6866c27d31ecfa5fd816143cf380b6ded72aa6  android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+f0514e5daa3f41146b9c85a7db56a3a08021ba01fb0a721823776838ec57934b  android/app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png
+f8d8ea7102f3c75d0fec61bf527e74efaa7a43a2237194944083791579f5bdc7  android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+2d72facd48721a41e2ce935f7b73589fae774ac7bd849ca18220dc3bcc8ea12d  android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+e3a96e3b8bea823380d59c8c71c424262915f984143edfc8ceaa77c0182bf817  android/app/src/main/res/values/colors.xml
+799cf4a141b412d290df7094e41a998a034c3287266a6bd46397e2be96ede21b  android/app/src/main/res/values/strings.xml
+cfb870ad7c785faba2644a5be104995dc51ae19034e93fed1bc8bb459e3ca2be  android/app/src/main/res/values/themes.xml
+b84e4aba20645043829feaa251b20999a6857f43c00ef24e4653c3fc4e45b15f  android/app/src/test/java/com/ankita/companion/AnkitaBrandingResourceTest.kt
+091dcbc349a21936748e2ae3d0a362e5b93f7f56b2640610524ddfd4897fa455  android/app/src/test/java/com/ankita/companion/AnkitaCompanionLogicTest.kt
+f38f3205c60a7ad3f3854f7c6043ddacf3a5dc61f63c4c9b83948809e976d625  android/app/src/test/java/com/ankita/companion/UnifiedAnkitaPhaseBTest.kt
+a273b7a69bfbcd7efda72f24e4a4c60fac93534dd7e2c4b1f8a225a42a66bb3e  android/app/src/test/java/com/ankita/companion/UnifiedAnkitaPhaseC15Test.kt
+5e36836c973d1e5cb5bd1d31823c661ce9d38c4c1086e70baafc3b65e4b51701  android/app/src/test/java/com/ankita/companion/UnifiedAnkitaPhaseC2ControllerTest.kt
+cfd0c515b708e23330e1193dd08586858aec6923e1ef56a070c27319a2c39396  android/app/src/test/java/com/ankita/companion/UnifiedAnkitaPhaseC2StateTest.kt
+864e00336df25570929af8c1f634ccab82523364d242f6e8837ed1e2e49b8afb  android/app/src/test/java/com/ankita/companion/UnifiedAnkitaPhaseCTest.kt
+c1cc65a199b6ff5cc760792c42700cb3e6fbfb32ffde201df781db12c85881c8  android/build.gradle.kts
+e978c34704dac08555f564bcb3e60c159c44b8a711f4a35ab62782b0fe8dacb4  android/companion/build.gradle.kts
+8bc0c87c6a05488c501d4ca8e2697bacbbdb7b5f153a227fb1aece9ab37c7691  android/companion/consumer-rules.pro
+13301ec8463f62fb235ed564e55d9d32237d080f5bfbba3e4e23cb2deda6678f  android/companion/src/main/AndroidManifest.xml
+c02d517650551639dea64d6b4c4e58210da41f757cfcfed6e389cf61115e0e30  android/companion/src/main/java/com/ankita/companion/AccessibilityActionGuard.kt
+f2f506d1352700c16c6a91ded6d6838a848a9ab779241f69dd6bde1cbcd06af6  android/companion/src/main/java/com/ankita/companion/AccessibilityStatusHelper.kt
+d9e6f7272fe94a1ca5f81423ddb1972f026023f80cf9af9fa36ee2c1ebef18cb  android/companion/src/main/java/com/ankita/companion/ActionConfirmationManager.kt
+a7979c2b4eb48beb651c27fb02030ee5fd8ed9e7994567f625a6d30be664b57a  android/companion/src/main/java/com/ankita/companion/AndroidActionManager.kt
+fafafc75d70754104454c0e96d107ca2b83aa7855414915d7518bdcf133331c4  android/companion/src/main/java/com/ankita/companion/AutomationControlState.kt
+80d59bb849336d8a5753f841da23e264af2c6213f2d14b7447fde5814e6c578e  android/companion/src/main/java/com/ankita/companion/AutomationHistoryManager.kt
+c3f8815c3393b79ad30296650091b1daf37cd86bc85f8f4bb79c611e73613cf0  android/companion/src/main/java/com/ankita/companion/BridgeReliability.kt
+273989e135823c7b66108c0c8ab9ec26419677e1bd08c5603bfddfcf9822f74d  android/companion/src/main/java/com/ankita/companion/CompanionBridgeClient.kt
+d3826a33f09142d84fa1b3aff0c119dd2fd346aaec93a91499ed3f78dadc4a61  android/companion/src/main/java/com/ankita/companion/CompanionBridgeSettings.kt
+39bd6b1eb28e59e768b9f727e9875bcdf60eee6470e0bd68511facf8604db5fe  android/companion/src/main/java/com/ankita/companion/CompanionGateway.kt
+b92a97f40b671bc7e3ad430fd54d3fa76155425ccb6646b5cbe823172bd87ef2  android/companion/src/main/java/com/ankita/companion/DeviceHealthProvider.kt
+1a4fb1f7c6e4ac2b03198e8979cf31ff5d3cbe12ad240e123eec2ad455cdd5f0  android/companion/src/main/java/com/ankita/companion/GestureAccessibilityService.kt
+eea3cad06e268caef7d1dac4d03740d8a993484c6eda51684e007b18c069c54e  android/companion/src/main/java/com/ankita/companion/LocalBridgeServer.kt
+02e63efab3a5d2ba12014a2048b7a54450a9b2d45aff0e44888fb00f515c41ec  android/companion/src/main/java/com/ankita/companion/PermissionManager.kt
+7aa147f6a866d47bd3c72d9918cfb4cace1cd275fa944fd12db1d074d5633a60  android/companion/src/main/java/com/ankita/companion/SecureDeviceStore.kt
+114deceab2944dd1ca3ffbeda9716471f117368d683c36e1cb0c7f2602b98a13  android/companion/src/main/res/values/strings.xml
+335c38918c56b200da3c9c77bd56b07c5ff0ae2c782ad539bf6119ed37854999  android/companion/src/main/res/xml/accessibility_service_config.xml
+678c35a27eeda302d6a960484179d118d08fb1edf05c1b40745bc7aed6e88f03  android/gradle.properties
+2a3e7a78b4ee1ae87e299b23eb8693350188a4db5067c77097c210a95819b393  android/settings.gradle.kts

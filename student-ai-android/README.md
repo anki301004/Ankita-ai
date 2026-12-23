@@ -1,121 +1,81 @@
 
-# ANKITA Student AI Assistant — Standalone Android APK
+# ANKITA Student AI Assistant — Standalone Capacitor Android Wrapper
 
-This folder contains a standalone Capacitor Android wrapper for the original ANKITA Student AI Assistant React/Vite web application.
+This directory packages the **original root React/Vite Student AI web application** (`../dist`) into a standalone Android APK using **Capacitor 7.6.11**.
 
-## Project identity
+It is completely separate from the native Companion projects (`android/` and `android-companion/`). It does **not** package, launch, or display any Companion UI.
 
-- App name: ANKITA Student AI Assistant
-- Android application ID: `com.ankita.studentaiassistant`
-- Capacitor version: `7.6.11`
-- Web application: Original React/Vite application in the repository root
-- Android wrapper: `student-ai-android/`
+## Identity
 
-This is a separate Android packaging project. It must not use or package the ANKITA Companion application or its Android source code.
+| Field | Value |
+|---|---|
+| App name | `ANKITA Student AI Assistant` |
+| Package ID (`appId`) | `com.ankita.studentaiassistant` |
+| Web asset directory (`webDir`) | `../dist` |
+| CI workflow | `.github/workflows/build-student-ai-apk.yml` |
+| CI trigger | `workflow_dispatch` only (manual) |
+| GitHub artifact name | `ankita-student-ai-debug-apk` |
+| APK filename | `ankita-student-ai-debug.apk` |
 
-## Requirements
+## Toolchain Note (Java 21 vs. Java 17)
 
-- Node.js 22
-- Java JDK 21
-- Android SDK
-- Android SDK Platform 35
-- Android SDK Build Tools 35.0.0
+Capacitor **7.6.11** (`@capacitor/android@7.6.11`) hardcodes `JavaVersion.VERSION_21` in `capacitor/build.gradle` alongside AGP `8.7.2`, Gradle `8.11.1`, `compileSdkVersion = 35`, `targetSdkVersion = 35`, and `minSdkVersion = 23`.
 
-Capacitor Android 7.6.11 requires Java 21. Java 17 may cause compilation errors such as `invalid source release: 21`.
+Because compiling `@capacitor/android@7.6.11` with JDK 17 fails with `error: invalid source release: 21`, the CI workflow configures **JDK 21 (Temurin)** with **Android SDK API 35** and **Node 22** (required by both `@capacitor/cli@7.6.11` `>=20.0.0` and root `vite@8.3.0` `^20.19.0 || >=22.12.0`).
 
-## Build the web application
+If JDK 17 is strictly required instead of JDK 21, the wrapper would need to be downgraded to Capacitor 6.x after explicit approval.
 
-Run these commands from the repository root:
+## Backend Limitation (Important)
+
+**No production backend URL is configured yet.**
+
+The root React/Vite app issues relative requests to backend routes including:
+- `/api/chat` (AI chat)
+- `/api/research/deep`, `/api/report/synthesize`, `/api/free/*` (research & synthesis)
+- `/api/tts` and `/api/voices` (text-to-speech)
+- `/api/transcribe` (audio transcription)
+- `/api/live` (live voice agent)
+- `/api/image/generate`, `/api/image/enhance`, `/api/vision/analyze`, `/api/flashcards/generate`, `/api/timetable/extract`
+- `/api/providers/*` (provider management)
+
+Inside a standalone Capacitor WebView served from `https://localhost`, relative `/api/*` requests have no Express server behind them. Therefore, **AI chat, research, TTS, transcription, live voice, and other backend-dependent features are NOT operational until a real HTTPS backend URL is deployed, configured, CORS-enabled for `https://localhost`, and verified end-to-end.**
+
+Security rules:
+- **Do not** invent a placeholder backend URL.
+- **Do not** embed API keys or provider secrets in frontend code or this APK.
+
+## Local Build Steps
+
+The `android/` native project inside `student-ai-android/` is generated on demand and is not committed.
 
 ```bash
-npm install
-npm run build
-```
+# 1. Build the original root React/Vite app into ../dist
+npm --prefix .. install --no-audit --no-fund
+npm --prefix .. run build
 
-The Vite build must generate the `dist/` directory.
+# 2. Install Capacitor 7.6.11 wrapper dependencies
+npm install --no-audit --no-fund
 
-## Install Android wrapper dependencies
-
-```bash
-cd student-ai-android
-npm install
-```
-
-## Add and synchronize Android
-
-If the Android platform has not been added yet:
-
-```bash
+# 3. Generate the Capacitor Android project and sync ../dist
 npx cap add android
-```
-
-Synchronize the web application:
-
-```bash
 npx cap sync android
-```
-
-## Build the debug APK
-
-```bash
+# 4. Assemble the debug APK (requires JDK 21 and Android SDK API 35)
 cd android
-./gradlew assembleDebug
+./gradlew assembleDebug --no-daemon --stacktrace
 ```
 
-The expected APK location is:
+Output debug APK:
+`student-ai-android/android/app/build/outputs/apk/debug/app-debug.apk`
 
-```text
-student-ai-android/android/app/build/outputs/apk/debug/app-debug.apk
-```
+## CI Workflow
 
-## GitHub Actions build
+`.github/workflows/build-student-ai-apk.yml` runs **only on manual `workflow_dispatch`**. It:
+1. Builds the root React/Vite app (`dist/`).
+2. Installs Capacitor `7.6.11` wrapper dependencies in `student-ai-android/`.
+3. Generates `student-ai-android/android/` with `npx cap add android` and syncs `../dist` with `npx cap sync android`.
+4. Builds the debug APK with Gradle using JDK 21 and Android SDK API 35.
+5. Copies it to `ankita-student-ai-debug.apk`.
+6. Verifies archive integrity (`unzip -t`), package ID & app label (`aapt2 dump badging`), debug signature (`apksigner verify`), size, and SHA-256 checksum.
+7. Uploads `ankita-student-ai-debug-apk` and `ankita-student-ai-debug-apk-sha256` artifacts.
 
-The standalone APK workflow is:
-
-```text
-.github/workflows/build-student-ai-apk.yml
-```
-
-It is configured for manual execution using `workflow_dispatch`.
-
-To build:
-
-1. Open the repository's Actions tab.
-2. Select **Build ANKITA Student AI Standalone APK**.
-3. Select the branch `feature/student-ai-standalone-apk`.
-4. Click **Run workflow**.
-5. Wait for the workflow to complete successfully.
-6. Download the `ankita-student-ai-debug-apk` artifact.
-
-The workflow should verify the application ID, app label, APK signature and SHA-256 checksum before uploading the APK artifact.
-
-## Backend configuration and limitations
-
-This Android wrapper packages the original frontend. It does not automatically deploy or provide a backend server.
-
-Features that require backend APIs will work only after a real HTTPS backend has been deployed and configured.
-
-Before release:
-
-- Configure the actual backend URL in the application's supported configuration.
-- Ensure the backend allows requests from the Capacitor Android origin, including `https://localhost`.
-- Verify API connectivity and authentication from the installed APK.
-- Never commit API keys, passwords, admin passcodes or other secrets into this repository.
-- Do not use a placeholder backend URL as a production endpoint.
-
-Without a configured backend, backend-dependent AI, search, provider failover and other server-powered features may not work.
-
-## Project separation and safety
-
-- Keep this wrapper separate from the ANKITA Companion Android application.
-- Do not copy Companion UI, source code, package IDs or build outputs into this project.
-- Do not modify unrelated application files as part of this wrapper setup.
-- Do not replace the production Android workflow.
-- Keep all standalone wrapper changes on `feature/student-ai-standalone-apk` until they are reviewed.
-
-## Expected application identity
-
-```text
-App name: ANKITA Student AI Assistant
-Application ID: com.ankita.studentaiassistant
-```
+This wrapper never modifies `android/`, `android-companion/`, `.github/workflows/build-apk.yml`, `.github/workflows/build-android-option-b.yml`, or any Companion APK routes.

@@ -19,12 +19,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -129,6 +133,237 @@ class AndroidChatHistoryGateway(context: Context) : ChatHistoryGateway {
 }
 
 /**
+ * Lifecycle state of [AnkitaRevokeGate].
+ * Transitions:
+ * - `OPEN -> DRAINING_AND_CLEARING` on [AnkitaRevokeGate.beginRevoke]
+ * - `DRAINING_AND_CLEARING -> OPEN` only when the *current* revoke token reports cleared & active
+ * - `DRAINING_AND_CLEARING -> FAILED_RETRY_REQUIRED` on failure, exception, or cancellation
+ * - `FAILED_RETRY_REQUIRED -> DRAINING_AND_CLEARING` on a subsequent revoke retry
+ */
+enum class RevokeGateState {
+    OPEN,
+    DRAINING_AND_CLEARING,
+    FAILED_RETRY_REQUIRED
+}
+
+/**
+ * Result of atomic operation admission against [AnkitaRevokeGate].
+ */
+sealed class AdmissionTicket {
+    data class Admitted(val revokeEpoch: Long) : AdmissionTicket()
+    data class Rejected(val gateState: RevokeGateState) : AdmissionTicket()
+}
+
+/**
+ * Authoritative token/epoch issued by [AnkitaRevokeGate.beginRevoke].
+ */
+data class RevokeTicket(
+    val token: Long,
+    val epoch: Long
+)
+
+/**
+ * Result of running a fenced synchronous history write through [AnkitaRevokeGate.withWriteFence].
+ */
+sealed class FencedWriteResult<out T> {
+    data class Executed<T>(val value: T) : FencedWriteResult<T>()
+    data object Skipped : FencedWriteResult<Nothing>()
+}
+
+/**
+ * Outcome of [AnkitaRevokeGate.executeRevoke].
+ */
+sealed class RevokeExecutionOutcome<out R> {
+    data class Completed<R>(
+        val result: R,
+        val historyCleared: Boolean,
+        val gateReopened: Boolean
+    ) : RevokeExecutionOutcome<R>()
+
+    data class Failed<R>(
+        val error: Throwable,
+        val gateState: RevokeGateState
+    ) : RevokeExecutionOutcome<R>()
+
+    data object Superseded : RevokeExecutionOutcome<Nothing>()
+}
+
+/**
+ * Single authoritative fail-closed revoke gate shared between [AnkitaChatControllerHolder] and
+ * [AnkitaChatController] (including any controller instance created mid-revoke).
+ *
+ * Strict lock-order DAG (never invert, never invoke callbacks/IO/Job.cancel under leaf locks):
+ * `revokeLifecycleMutex -> historyWriteMutex -> AnkitaChatController.stateLock -> lock`
+ */
+class AnkitaRevokeGate {
+    // Leaf JVM monitor guarding ONLY state, revokeEpoch, and activeRevokeToken.
+    private val lock = Any()
+    // Outermost coroutine mutex serializing the entire drain + persistent clear lifecycle.
+    private val revokeLifecycleMutex = Mutex()
+    // Single authoritative coroutine mutex fencing all persistent history writes and revoke clears.
+    private val historyWriteMutex = Mutex()
+
+    private var state: RevokeGateState = RevokeGateState.OPEN
+    private var revokeEpoch: Long = 0L
+    private var activeRevokeToken: Long = 0L
+
+    fun tryAdmitOperation(): AdmissionTicket = synchronized(lock) {
+        if (state == RevokeGateState.OPEN) {
+            AdmissionTicket.Admitted(revokeEpoch)
+        } else {
+            AdmissionTicket.Rejected(state)
+        }
+    }
+
+    fun isEpochStillOpen(expectedEpoch: Long): Boolean = synchronized(lock) {
+        state == RevokeGateState.OPEN && revokeEpoch == expectedEpoch
+    }
+
+    fun isOpen(): Boolean = synchronized(lock) {
+        state == RevokeGateState.OPEN
+    }
+
+    fun currentState(): RevokeGateState = synchronized(lock) { state }
+
+    fun currentEpoch(): Long = synchronized(lock) { revokeEpoch }
+
+    /**
+     * Immediately closes the gate (fail-closed), advances [revokeEpoch], and mints a unique
+     * authoritative [RevokeTicket]. Safe to call from any thread; never blocks.
+     */
+    fun beginRevoke(): RevokeTicket = synchronized(lock) {
+        state = RevokeGateState.DRAINING_AND_CLEARING
+        revokeEpoch += 1L
+        activeRevokeToken += 1L
+        RevokeTicket(token = activeRevokeToken, epoch = revokeEpoch)
+    }
+
+    fun isCurrentRevokeToken(token: Long): Boolean = synchronized(lock) {
+        token == activeRevokeToken
+    }
+
+    /**
+     * Applies completion for [token]. Stale tokens are ignored and can never reopen the gate.
+     */
+    fun completeRevoke(token: Long, persistentHistoryCleared: Boolean): Boolean = synchronized(lock) {
+        if (token != activeRevokeToken) return@synchronized false
+        state = if (persistentHistoryCleared) {
+            RevokeGateState.OPEN
+        } else {
+            RevokeGateState.FAILED_RETRY_REQUIRED
+        }
+        true
+    }
+
+    /**
+     * Executes a synchronous persistent write on [ioDispatcher] guarded by [historyWriteMutex].
+     * Revalidates [expectedEpoch] and [isStillValid] *inside* the mutex immediately before
+     * executing [block] so cancelled or revoked writes can never slip past revoke drain or clear.
+     */
+    suspend fun <T> withWriteFence(
+        ioDispatcher: CoroutineDispatcher,
+        expectedEpoch: Long,
+        isStillValid: () -> Boolean,
+        block: () -> T
+    ): FencedWriteResult<T> = withContext(ioDispatcher) {
+        historyWriteMutex.withLock {
+            if (!isEpochStillOpen(expectedEpoch) || !isStillValid()) {
+                FencedWriteResult.Skipped
+            } else {
+                FencedWriteResult.Executed(block())
+            }
+        }
+    }
+
+    /**
+     * Drains in-flight revoke/write work without reopening the gate. Used exclusively by the
+     * deprecated [AnkitaChatController.resetForRevokeAndAwaitWrites] compatibility shim.
+     */
+    internal suspend fun drainWithoutReopening(
+        ioDispatcher: CoroutineDispatcher,
+        ticket: RevokeTicket
+    ) {
+        withContext(ioDispatcher) {
+            revokeLifecycleMutex.withLock {
+                if (!isCurrentRevokeToken(ticket.token)) return@withLock
+                historyWriteMutex.withLock {
+                    // Fail-closed drain barrier only; intentionally never calls completeRevoke(..., true).
+                }
+            }
+        }
+    }
+
+    /**
+     * Atomically closes the gate, runs immediate non-blocking invalidation, serializes draining
+     * and synchronous [clearPersistentData] under `revokeLifecycleMutex -> historyWriteMutex`,
+     * and reopens the gate ONLY if [ticket] is still authoritative, [isHistoryCleared] returned
+     * `true`, and this coroutine is still active when the synchronous clear returns.
+     *
+     * Never wraps mutex waits in `NonCancellable`. If cancelled while waiting for either mutex,
+     * the gate remains closed (`DRAINING_AND_CLEARING`). If cancelled while [clearPersistentData]
+     * is executing synchronously, both mutexes remain held until it returns, after which the
+     * gate transitions to `FAILED_RETRY_REQUIRED`.
+     */
+    suspend fun <R> executeRevoke(
+        ioDispatcher: CoroutineDispatcher,
+        onBeforeLockInvalidation: () -> Unit = {},
+        clearPersistentData: () -> R,
+        isHistoryCleared: (R) -> Boolean
+    ): RevokeExecutionOutcome<R> {
+        val ticket = beginRevoke()
+        onBeforeLockInvalidation()
+
+        return withContext(ioDispatcher) {
+            revokeLifecycleMutex.withLock {
+                if (!isCurrentRevokeToken(ticket.token)) {
+                    return@withLock RevokeExecutionOutcome.Superseded
+                }
+                historyWriteMutex.withLock {
+                    if (!isCurrentRevokeToken(ticket.token)) {
+                        return@withLock RevokeExecutionOutcome.Superseded
+                    }
+                    val clearResult = try {
+                        clearPersistentData()
+                    } catch (e: CancellationException) {
+                        completeRevoke(ticket.token, persistentHistoryCleared = false)
+                        throw e
+                    } catch (t: Throwable) {
+                        completeRevoke(ticket.token, persistentHistoryCleared = false)
+                        return@withLock RevokeExecutionOutcome.Failed(
+                            error = t,
+                            gateState = currentState()
+                        )
+                    }
+                    val cleared = try {
+                        isHistoryCleared(clearResult)
+                    } catch (e: CancellationException) {
+                        completeRevoke(ticket.token, persistentHistoryCleared = false)
+                        throw e
+                    } catch (t: Throwable) {
+                        completeRevoke(ticket.token, persistentHistoryCleared = false)
+                        return@withLock RevokeExecutionOutcome.Failed(
+                            error = t,
+                            gateState = currentState()
+                        )
+                    }
+                    val canReopen = cleared && currentCoroutineContext().isActive
+                    val applied = completeRevoke(ticket.token, persistentHistoryCleared = canReopen)
+                    if (!applied) {
+                        RevokeExecutionOutcome.Superseded
+                    } else {
+                        RevokeExecutionOutcome.Completed(
+                            result = clearResult,
+                            historyCleared = cleared,
+                            gateReopened = canReopen
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Phase C2 native chat controller coordinating:
  * - Streaming SSE chat requests with ~55 ms delta coalescing
  * - Monotonic turn-token fencing against stale callbacks
@@ -136,7 +371,7 @@ class AndroidChatHistoryGateway(context: Context) : ChatHistoryGateway {
  * - Bounded in-memory sanitized citations (never persisted in [ChatHistoryStore])
  * - Off-main-thread encrypted conversation history persistence
  * - `PAUSED` (chat allowed) vs `EMERGENCY_STOP` (chat blocked + active stream cancelled)
- * - Revoke/reset hygiene and clean coroutine lifecycle shutdown
+ * - Fail-closed [AnkitaRevokeGate] admission/write fencing and clean coroutine lifecycle shutdown
  */
 class AnkitaChatController(
     private val scope: CoroutineScope,
@@ -147,7 +382,8 @@ class AnkitaChatController(
     private val deltaFlushIntervalMs: Long = DEFAULT_DELTA_FLUSH_INTERVAL_MS,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val idGenerator: () -> String = { UUID.randomUUID().toString() },
-    private val onHistoryCountChanged: (Int) -> Unit = {}
+    private val onHistoryCountChanged: (Int) -> Unit = {},
+    private val revokeGate: AnkitaRevokeGate = AnkitaRevokeGate()
 ) {
     private val stateLock = Any()
     private val activeTurnToken = AtomicLong(0L)
@@ -260,20 +496,48 @@ class AnkitaChatController(
 
     fun loadHistory() {
         if (shutDown.get()) return
-        val epoch = historyEpoch.incrementAndGet()
-        val prevJob = synchronized(stateLock) { activeHistoryJob }
+        var admittedEpoch = -1L
+        var epoch = -1L
+        var rejectedState: RevokeGateState? = null
+        val prevJob = synchronized(stateLock) {
+            if (shutDown.get()) return
+            when (val ticket = revokeGate.tryAdmitOperation()) {
+                is AdmissionTicket.Admitted -> {
+                    admittedEpoch = ticket.revokeEpoch
+                    epoch = historyEpoch.incrementAndGet()
+                    activeHistoryJob
+                }
+                is AdmissionTicket.Rejected -> {
+                    rejectedState = ticket.gateState
+                    null
+                }
+            }
+        }
+        rejectedState?.let { gateState ->
+            _persistenceNotice.value = noticeForRejectedGate(gateState)
+            return
+        }
         prevJob?.cancel()
 
         val job = scope.launch {
+            if (shutDown.get() || epoch != historyEpoch.get() || !revokeGate.isEpochStillOpen(admittedEpoch)) {
+                return@launch
+            }
             val loadResult = runCatching {
                 withContext(ioDispatcher) {
+                    if (shutDown.get() || epoch != historyEpoch.get() || !revokeGate.isEpochStillOpen(admittedEpoch)) {
+                        return@withContext null
+                    }
                     history.listSessions()
                         .sortedByDescending { it.updatedAtMs }
                         .map { ChatSessionSummary.fromStoredSession(it) }
                 }
             }
-            if (shutDown.get() || epoch != historyEpoch.get()) return@launch
+            if (shutDown.get() || epoch != historyEpoch.get() || !revokeGate.isEpochStillOpen(admittedEpoch)) {
+                return@launch
+            }
             loadResult.onSuccess { summaries ->
+                if (summaries == null) return@onSuccess
                 _uiState.update { current ->
                     current.copy(
                         sessions = summaries,
@@ -288,7 +552,17 @@ class AnkitaChatController(
                 _persistenceNotice.value = NOTICE_HISTORY_LOAD_FAILED
             }
         }
-        synchronized(stateLock) { activeHistoryJob = job }
+        val shouldCancelNewJob = synchronized(stateLock) {
+            if (shutDown.get() || epoch != historyEpoch.get() || !revokeGate.isEpochStillOpen(admittedEpoch)) {
+                true
+            } else {
+                activeHistoryJob = job
+                false
+            }
+        }
+        if (shouldCancelNewJob) {
+            job.cancel()
+        }
     }
 
     fun sendMessage() {
@@ -397,19 +671,47 @@ class AnkitaChatController(
         if (shutDown.get()) return
         val cleanId = sessionId.trim()
         if (cleanId.isEmpty()) return
-        val epoch = historyEpoch.incrementAndGet()
+        var admittedEpoch = -1L
+        var epoch = -1L
+        var rejectedState: RevokeGateState? = null
+        val prevHistoryJob = synchronized(stateLock) {
+            if (shutDown.get()) return
+            when (val ticket = revokeGate.tryAdmitOperation()) {
+                is AdmissionTicket.Admitted -> {
+                    admittedEpoch = ticket.revokeEpoch
+                    epoch = historyEpoch.incrementAndGet()
+                    activeHistoryJob
+                }
+                is AdmissionTicket.Rejected -> {
+                    rejectedState = ticket.gateState
+                    null
+                }
+            }
+        }
+        rejectedState?.let { gateState ->
+            _persistenceNotice.value = noticeForRejectedGate(gateState)
+            return
+        }
         invalidateActiveStream(cancelBackend = true)
-        val prevHistoryJob = synchronized(stateLock) { activeHistoryJob }
         prevHistoryJob?.cancel()
 
         val job = scope.launch {
+            if (shutDown.get() || epoch != historyEpoch.get() || !revokeGate.isEpochStillOpen(admittedEpoch)) {
+                return@launch
+            }
             val loadedResult = runCatching {
                 withContext(ioDispatcher) {
-                    history.getSession(cleanId)
+                    if (shutDown.get() || epoch != historyEpoch.get() || !revokeGate.isEpochStillOpen(admittedEpoch)) {
+                        return@withContext null to true
+                    }
+                    history.getSession(cleanId) to false
                 }
             }
-            if (shutDown.get() || epoch != historyEpoch.get()) return@launch
-            loadedResult.onSuccess { session ->
+            if (shutDown.get() || epoch != historyEpoch.get() || !revokeGate.isEpochStillOpen(admittedEpoch)) {
+                return@launch
+            }
+            loadedResult.onSuccess { (session, skipped) ->
+                if (skipped) return@onSuccess
                 if (session == null) {
                     _persistenceNotice.value = NOTICE_SESSION_NOT_FOUND
                     return@onSuccess
@@ -438,26 +740,58 @@ class AnkitaChatController(
                 _persistenceNotice.value = NOTICE_HISTORY_LOAD_FAILED
             }
         }
-        synchronized(stateLock) { activeHistoryJob = job }
+        val shouldCancelNewJob = synchronized(stateLock) {
+            if (shutDown.get() || epoch != historyEpoch.get() || !revokeGate.isEpochStillOpen(admittedEpoch)) {
+                true
+            } else {
+                activeHistoryJob = job
+                false
+            }
+        }
+        if (shouldCancelNewJob) {
+            job.cancel()
+        }
     }
 
     fun deleteSession(sessionId: String) {
         if (shutDown.get()) return
         val cleanId = sessionId.trim()
         if (cleanId.isEmpty()) return
-        val shouldCancelActive = synchronized(stateLock) {
-            streamingSessionId == cleanId || _uiState.value.activeSessionId == cleanId
+        var admittedEpoch = -1L
+        var epoch = -1L
+        var shouldCancelActive = false
+        var rejectedState: RevokeGateState? = null
+        val prevHistoryJob = synchronized(stateLock) {
+            if (shutDown.get()) return
+            when (val ticket = revokeGate.tryAdmitOperation()) {
+                is AdmissionTicket.Admitted -> {
+                    admittedEpoch = ticket.revokeEpoch
+                    shouldCancelActive = streamingSessionId == cleanId || _uiState.value.activeSessionId == cleanId
+                    epoch = historyEpoch.incrementAndGet()
+                    activeHistoryJob
+                }
+                is AdmissionTicket.Rejected -> {
+                    rejectedState = ticket.gateState
+                    null
+                }
+            }
         }
-        val epoch = historyEpoch.incrementAndGet()
+        rejectedState?.let { gateState ->
+            _persistenceNotice.value = noticeForRejectedGate(gateState)
+            return
+        }
         if (shouldCancelActive) {
             invalidateActiveStream(cancelBackend = true)
         }
-        val prevHistoryJob = synchronized(stateLock) { activeHistoryJob }
         prevHistoryJob?.cancel()
 
         val job = scope.launch {
             val deleteResult = runCatching {
-                withContext(ioDispatcher) {
+                revokeGate.withWriteFence(
+                    ioDispatcher = ioDispatcher,
+                    expectedEpoch = admittedEpoch,
+                    isStillValid = { !shutDown.get() && epoch == historyEpoch.get() }
+                ) {
                     val deleted = history.deleteSession(cleanId)
                     val remaining = if (deleted) {
                         history.listSessions()
@@ -469,8 +803,14 @@ class AnkitaChatController(
                     deleted to remaining
                 }
             }
-            if (shutDown.get() || epoch != historyEpoch.get()) return@launch
-            deleteResult.onSuccess { (deleted, remaining) ->
+            if (shutDown.get() || epoch != historyEpoch.get() || !revokeGate.isEpochStillOpen(admittedEpoch)) {
+                return@launch
+            }
+            deleteResult.onSuccess { fenced ->
+                val (deleted, remaining) = when (fenced) {
+                    FencedWriteResult.Skipped -> return@onSuccess
+                    is FencedWriteResult.Executed -> fenced.value
+                }
                 if (!deleted || remaining == null) {
                     _persistenceNotice.value = NOTICE_SESSION_DELETE_FAILED
                     return@onSuccess
@@ -501,15 +841,86 @@ class AnkitaChatController(
                 _persistenceNotice.value = NOTICE_SESSION_DELETE_FAILED
             }
         }
-        synchronized(stateLock) { activeHistoryJob = job }
+        val shouldCancelNewJob = synchronized(stateLock) {
+            if (shutDown.get() || epoch != historyEpoch.get() || !revokeGate.isEpochStillOpen(admittedEpoch)) {
+                true
+            } else {
+                activeHistoryJob = job
+                false
+            }
+        }
+        if (shouldCancelNewJob) {
+            job.cancel()
+        }
     }
+
+    fun isRevokeGateOpen(): Boolean = revokeGate.isOpen()
+
+    fun revokeGateState(): RevokeGateState = revokeGate.currentState()
 
     fun cancelForEmergencyStop() {
         if (shutDown.get()) return
         handleEmergencyStopTriggered(controlStateFlow.value)
     }
 
+    /**
+     * Immediately closes the shared fail-closed [revokeGate], invalidates active chat/history
+     * work, and clears **in-memory** controller state.
+     *
+     * Contract:
+     * - **Non-blocking & fail-closed**: Never blocks the calling (Android Main) thread and does
+     *   **not** erase persistent encrypted history in [ChatHistoryStore] or auto-reopen the gate.
+     * - Advances the gate revoke token/epoch, [historyEpoch], and [activeTurnToken] so zero new
+     *   backend requests or history operations can be admitted.
+     * - Does **not** wait for a persistence write that has already entered `historyWriteMutex`.
+     *   Async revoke callers that invoke `ChatHistoryStore.clearAll()` MUST use [executeRevoke]
+     *   so draining and persistent erasure remain serialized under the gate lifecycle mutex.
+     */
     fun resetForRevoke() {
+        revokeGate.beginRevoke()
+        invalidateAfterGateClosed()
+    }
+
+    /**
+     * Executes the complete fail-closed revoke lifecycle: closes [revokeGate], invalidates active
+     * in-memory work, drains any in-flight history write, runs synchronous [clearPersistentData]
+     * while holding both revoke lifecycle and write-fence mutexes, and reopens the gate ONLY when
+     * this revoke token is still current, [isHistoryCleared] returns `true`, and this coroutine
+     * remains active.
+     */
+    suspend fun <R> executeRevoke(
+        clearPersistentData: () -> R,
+        isHistoryCleared: (R) -> Boolean
+    ): RevokeExecutionOutcome<R> = revokeGate.executeRevoke(
+        ioDispatcher = ioDispatcher,
+        onBeforeLockInvalidation = { invalidateAfterGateClosed() },
+        clearPersistentData = clearPersistentData,
+        isHistoryCleared = isHistoryCleared
+    )
+
+    suspend fun executeRevoke(
+        clearPersistentHistory: () -> Boolean
+    ): RevokeExecutionOutcome<Boolean> = executeRevoke(
+        clearPersistentData = clearPersistentHistory,
+        isHistoryCleared = { it }
+    )
+
+    /**
+     * Compatibility shim that closes [revokeGate], invalidates in-memory state, and suspends
+     * until any already-entered persistent write finishes — **without** reopening the gate.
+     * Callers must migrate to [executeRevoke] so persistent clearing runs inside the gate.
+     */
+    @Deprecated(
+        message = "Use executeRevoke() so the fail-closed revoke gate spans drain and persistent clear.",
+        replaceWith = ReplaceWith("executeRevoke(clearPersistentData, isHistoryCleared)")
+    )
+    suspend fun resetForRevokeAndAwaitWrites() {
+        val ticket = revokeGate.beginRevoke()
+        invalidateAfterGateClosed()
+        revokeGate.drainWithoutReopening(ioDispatcher, ticket)
+    }
+
+    internal fun invalidateAfterGateClosed() {
         historyEpoch.incrementAndGet()
         val jobsToCancel = invalidateActiveStreamLockedAndReturnJobs(
             cancelBackend = false,
@@ -598,33 +1009,49 @@ class AnkitaChatController(
             }
         }
 
-        // Reserve a monotonic turn token strictly under stateLock so a rejected double-tap
-        // never bumps activeTurnToken and invalidates a legitimate in-flight stream.
+        // Reserve a monotonic turn token and atomically admit against revokeGate strictly under
+        // stateLock so rejected operations or double-taps cannot invalidate streams or start work.
         var token = -1L
+        var opRevokeEpoch = -1L
+        var rejectedState: RevokeGateState? = null
         val prevJobs = synchronized(stateLock) {
+            if (shutDown.get()) return
             if (activeStreamJob?.isActive == true || streamingToken >= 0L) {
                 return
             }
-            token = activeTurnToken.incrementAndGet()
-            streamingToken = token
-            streamingSessionId = _uiState.value.activeSessionId
-            streamingMessageId = null
-            streamingPrompt = trimmedPrompt
-            streamingTextBuffer = StringBuilder()
-            streamingDirty = false
-            streamingHasFlushedFirstToken = false
-            streamingLastFlushMs = 0L
-            streamingCancelledByUser = false
-            streamingCancelledByEmergencyStop = false
-            streamingInvalidated = false
-            streamingCitations.clear()
-            val prevFlush = activeFlushJob
-            activeFlushJob = null
-            val prevStream = activeStreamJob
-            prevStream to prevFlush
+            when (val ticket = revokeGate.tryAdmitOperation()) {
+                is AdmissionTicket.Admitted -> {
+                    token = activeTurnToken.incrementAndGet()
+                    opRevokeEpoch = ticket.revokeEpoch
+                    streamingToken = token
+                    streamingSessionId = _uiState.value.activeSessionId
+                    streamingMessageId = null
+                    streamingPrompt = trimmedPrompt
+                    streamingTextBuffer = StringBuilder()
+                    streamingDirty = false
+                    streamingHasFlushedFirstToken = false
+                    streamingLastFlushMs = 0L
+                    streamingCancelledByUser = false
+                    streamingCancelledByEmergencyStop = false
+                    streamingInvalidated = false
+                    streamingCitations.clear()
+                    val prevFlush = activeFlushJob
+                    activeFlushJob = null
+                    val prevStream = activeStreamJob
+                    prevStream to prevFlush
+                }
+                is AdmissionTicket.Rejected -> {
+                    rejectedState = ticket.gateState
+                    null
+                }
+            }
         }
-        prevJobs.second?.cancel()
-        prevJobs.first?.cancel()
+        rejectedState?.let { gateState ->
+            emitRevokeRejectedError(gateState, trimmedPrompt)
+            return
+        }
+        prevJobs?.second?.cancel()
+        prevJobs?.first?.cancel()
 
         val styleToUse = responseStyleOverride ?: _uiState.value.composer.responseStyle
         val liveWebSearch = _uiState.value.composer.liveWebSearch
@@ -633,12 +1060,14 @@ class AnkitaChatController(
 
         val streamJob = scope.launch {
             try {
+                if (!isTurnStillValid(token) || !revokeGate.isEpochStillOpen(opRevokeEpoch)) return@launch
+
                 // Step 1: Resolve configured backend URL off main thread.
                 val configuredBaseUrl = runCatching {
                     withContext(ioDispatcher) { backend.resolveBaseUrl() }
                 }.getOrNull()
 
-                if (!isTurnStillValid(token)) return@launch
+                if (!isTurnStillValid(token) || !revokeGate.isEpochStillOpen(opRevokeEpoch)) return@launch
 
                 val controlBeforeSend = controlStateFlow.value
                 if (!AnkitaLayoutPolicy.canUseAiChat(controlBeforeSend)) {
@@ -700,10 +1129,20 @@ class AnkitaChatController(
 
                 if (resolvedSessionId == null) {
                     val createdResult = runCatching {
-                        withContext(ioDispatcher) { history.createSession(derivedTitle) }
+                        revokeGate.withWriteFence(
+                            ioDispatcher = ioDispatcher,
+                            expectedEpoch = opRevokeEpoch,
+                            isStillValid = { isTurnStillValid(token) }
+                        ) {
+                            history.createSession(derivedTitle)
+                        }
                     }
-                    if (!isTurnStillValid(token)) return@launch
-                    createdResult.onSuccess { created ->
+                    if (!isTurnStillValid(token) || !revokeGate.isEpochStillOpen(opRevokeEpoch)) return@launch
+                    createdResult.onSuccess { fenced ->
+                        val created = when (fenced) {
+                            FencedWriteResult.Skipped -> return@launch
+                            is FencedWriteResult.Executed -> fenced.value
+                        }
                         resolvedSessionId = created.id
                         resolvedSessionTitle = AnkitaChatPolicy.deriveSessionTitle(created.title)
                     }.onFailure { err ->
@@ -728,7 +1167,11 @@ class AnkitaChatController(
                 // Step 3: Persist user message on Dispatchers.IO unless retrying an already-present prompt.
                 if (!reuseTrailingUserMessage) {
                     val persistUserResult = runCatching {
-                        withContext(ioDispatcher) {
+                        revokeGate.withWriteFence(
+                            ioDispatcher = ioDispatcher,
+                            expectedEpoch = opRevokeEpoch,
+                            isStillValid = { isTurnStillValid(token) }
+                        ) {
                             val updated = history.appendMessage(
                                 sessionId = sessionId,
                                 role = ChatMessageRole.USER.wireValue,
@@ -745,8 +1188,12 @@ class AnkitaChatController(
                             updated to summaries
                         }
                     }
-                    if (!isTurnStillValid(token)) return@launch
-                    persistUserResult.onSuccess { (updatedSession, summaries) ->
+                    if (!isTurnStillValid(token) || !revokeGate.isEpochStillOpen(opRevokeEpoch)) return@launch
+                    persistUserResult.onSuccess { fenced ->
+                        val (updatedSession, summaries) = when (fenced) {
+                            FencedWriteResult.Skipped -> return@launch
+                            is FencedWriteResult.Executed -> fenced.value
+                        }
                         if (updatedSession == null) {
                             persistedNotice = NOTICE_HISTORY_SAVE_FAILED
                         } else {
@@ -762,7 +1209,7 @@ class AnkitaChatController(
                     }
                 }
 
-                if (!isTurnStillValid(token)) return@launch
+                if (!isTurnStillValid(token) || !revokeGate.isEpochStillOpen(opRevokeEpoch)) return@launch
                 if (!AnkitaLayoutPolicy.canUseAiChat(controlStateFlow.value)) {
                     handleEmergencyStopTriggered(controlStateFlow.value)
                     return@launch
@@ -824,11 +1271,18 @@ class AnkitaChatController(
                     lowDataMode = lowDataMode
                 )
 
+                if (!isTurnStillValid(token) || !revokeGate.isEpochStillOpen(opRevokeEpoch)) return@launch
+
                 val streamResult = withContext(ioDispatcher) {
+                    if (!isTurnStillValid(token) || !revokeGate.isEpochStillOpen(opRevokeEpoch)) {
+                        return@withContext null
+                    }
                     backend.streamChat(
                         request = request,
                         isCancelled = {
-                            !isTurnStillValid(token) || !AnkitaLayoutPolicy.canUseAiChat(controlStateFlow.value)
+                            !isTurnStillValid(token) ||
+                                !revokeGate.isEpochStillOpen(opRevokeEpoch) ||
+                                !AnkitaLayoutPolicy.canUseAiChat(controlStateFlow.value)
                         },
                         onDelta = { delta ->
                             handleStreamDelta(token, sessionId, placeholderId, delta)
@@ -855,7 +1309,10 @@ class AnkitaChatController(
                 }
                 finalBuffered.first?.cancel()
 
-                if (!isTurnStillValid(token, expectedSessionId = sessionId)) return@launch
+                if (streamResult == null) return@launch
+                if (!isTurnStillValid(token, expectedSessionId = sessionId) || !revokeGate.isEpochStillOpen(opRevokeEpoch)) {
+                    return@launch
+                }
 
                 val controlAfterStream = controlStateFlow.value
                 if (!AnkitaLayoutPolicy.canUseAiChat(controlAfterStream)) {
@@ -866,6 +1323,7 @@ class AnkitaChatController(
                 if (streamResult.ok && streamResult.fullText.isNotBlank()) {
                     finalizeSuccess(
                         token = token,
+                        opRevokeEpoch = opRevokeEpoch,
                         sessionId = sessionId,
                         placeholderId = placeholderId,
                         result = streamResult
@@ -937,7 +1395,7 @@ class AnkitaChatController(
         }
 
         val shouldCancelNewStream = synchronized(stateLock) {
-            if (streamingToken == token) {
+            if (!shutDown.get() && streamingToken == token && revokeGate.isEpochStillOpen(opRevokeEpoch)) {
                 activeStreamJob = streamJob
                 false
             } else {
@@ -1119,6 +1577,7 @@ class AnkitaChatController(
 
     private suspend fun finalizeSuccess(
         token: Long,
+        opRevokeEpoch: Long,
         sessionId: String,
         placeholderId: String,
         result: ChatStreamResult
@@ -1142,9 +1601,16 @@ class AnkitaChatController(
         val finalModel = result.model.trim()
             .ifBlank { currentProvider?.model.orEmpty() }
 
-        // Persist completed assistant message on Dispatchers.IO.
+        // Persist completed assistant message on Dispatchers.IO under the authoritative revoke write-fence.
         val persistResult = runCatching {
-            withContext(ioDispatcher) {
+            revokeGate.withWriteFence(
+                ioDispatcher = ioDispatcher,
+                expectedEpoch = opRevokeEpoch,
+                isStillValid = {
+                    isTurnStillValid(token, expectedSessionId = sessionId) &&
+                        AnkitaLayoutPolicy.canUseAiChat(controlStateFlow.value)
+                }
+            ) {
                 val updated = history.appendMessage(
                     sessionId = sessionId,
                     role = ChatMessageRole.ASSISTANT.wireValue,
@@ -1164,7 +1630,9 @@ class AnkitaChatController(
             }
         }
 
-        if (!isTurnStillValid(token, expectedSessionId = sessionId)) return
+        if (!isTurnStillValid(token, expectedSessionId = sessionId) || !revokeGate.isEpochStillOpen(opRevokeEpoch)) {
+            return
+        }
         val controlNow = controlStateFlow.value
         if (!AnkitaLayoutPolicy.canUseAiChat(controlNow)) {
             handleEmergencyStopTriggered(controlNow)
@@ -1174,7 +1642,11 @@ class AnkitaChatController(
         var finalMessageId = placeholderId
         var persistedSummaries: List<ChatSessionSummary>? = null
         var notice: String? = null
-        persistResult.onSuccess { (updatedSession, summaries) ->
+        persistResult.onSuccess { fenced ->
+            val (updatedSession, summaries) = when (fenced) {
+                FencedWriteResult.Skipped -> return
+                is FencedWriteResult.Executed -> fenced.value
+            }
             if (updatedSession == null) {
                 notice = NOTICE_REPLY_SAVE_FAILED
             } else {
@@ -1453,6 +1925,27 @@ class AnkitaChatController(
         runCatching { onHistoryCountChanged(count) }
     }
 
+    private fun noticeForRejectedGate(gateState: RevokeGateState): String = when (gateState) {
+        RevokeGateState.FAILED_RETRY_REQUIRED -> NOTICE_REVOKE_FAILED_RETRY
+        RevokeGateState.DRAINING_AND_CLEARING,
+        RevokeGateState.OPEN -> NOTICE_REVOKE_IN_PROGRESS
+    }
+
+    private fun emitRevokeRejectedError(gateState: RevokeGateState, failedPrompt: String) {
+        val notice = noticeForRejectedGate(gateState)
+        _persistenceNotice.value = notice
+        _uiState.update { current ->
+            current.copy(
+                error = ChatErrorState.create(
+                    rawMessage = notice,
+                    failedPrompt = failedPrompt,
+                    retryable = false,
+                    isEmergencyBlocked = false
+                )
+            )
+        }
+    }
+
     private sealed class DeltaAction {
         data class FlushNow(val text: String) : DeltaAction()
         data class ScheduleFlush(val delayMs: Long) : DeltaAction()
@@ -1501,16 +1994,22 @@ class AnkitaChatController(
             "Selected conversation is no longer available."
         private const val NOTICE_SESSION_DELETE_FAILED =
             "Conversation could not be deleted from encrypted history."
+        private const val NOTICE_REVOKE_IN_PROGRESS =
+            "Data reset is in progress. Please wait until clearing completes."
+        private const val NOTICE_REVOKE_FAILED_RETRY =
+            "Previous data reset did not finish. Please retry clearing local data before chatting."
     }
 }
 
 /**
- * Process-scoped holder for [AnkitaChatController], reusing [AnkitaApiClientHolder] so
- * configuration changes / split-screen resizing on tablets never duplicate API clients or
- * lose an active chat stream. Holds zero Activity Context references.
+ * Process-scoped holder for [AnkitaChatController], reusing [AnkitaApiClientHolder] and owning
+ * the single authoritative [sharedRevokeGate] so configuration changes, split-screen resizing,
+ * or controller creation mid-revoke always observe the same fail-closed gate state.
+ * Holds zero Activity Context references.
  */
 object AnkitaChatControllerHolder {
     private val lock = Any()
+    private val sharedRevokeGate = AnkitaRevokeGate()
 
     @Volatile
     private var instance: AnkitaChatController? = null
@@ -1530,7 +2029,8 @@ object AnkitaChatControllerHolder {
                     backend = AndroidChatBackendGateway(apiClient),
                     history = AndroidChatHistoryGateway(appContext),
                     controlStateFlow = AutomationControlState.state,
-                    ioDispatcher = Dispatchers.IO
+                    ioDispatcher = Dispatchers.IO,
+                    revokeGate = sharedRevokeGate
                 )
                 holderScope = scope
                 instance = created
@@ -1541,14 +2041,70 @@ object AnkitaChatControllerHolder {
 
     fun peek(): AnkitaChatController? = instance
 
+    fun isRevokeGateOpen(): Boolean = sharedRevokeGate.isOpen()
+
+    fun revokeGateState(): RevokeGateState = sharedRevokeGate.currentState()
+
     fun cancelForEmergencyStop() {
         instance?.cancelForEmergencyStop()
         AnkitaApiClientHolder.cancelActive()
     }
 
+    /**
+     * Immediate non-blocking fail-closed invalidation using the single authoritative
+     * [sharedRevokeGate] (does NOT wait for already-entered IO writes or erase persistent
+     * `ChatHistoryStore`). Use [executeRevoke] to run persistent clearing under the gate.
+     */
     fun resetForRevoke() {
-        instance?.resetForRevoke()
-        AnkitaApiClientHolder.cancelActive()
+        sharedRevokeGate.beginRevoke()
+        val controller = instance
+        controller?.invalidateAfterGateClosed()
+        runCatching { AnkitaApiClientHolder.cancelActive() }
+    }
+
+    /**
+     * Executes the complete fail-closed revoke lifecycle using [sharedRevokeGate]: closes the
+     * gate, invalidates any active controller and HTTP stream, drains in-flight history writes,
+     * executes synchronous [clearPersistentData], and reopens only if authoritative, cleared,
+     * and still active.
+     */
+    suspend fun <R> executeRevoke(
+        clearPersistentData: () -> R,
+        isHistoryCleared: (R) -> Boolean
+    ): RevokeExecutionOutcome<R> {
+        val controller = instance
+        return sharedRevokeGate.executeRevoke(
+            ioDispatcher = Dispatchers.IO,
+            onBeforeLockInvalidation = {
+                controller?.invalidateAfterGateClosed()
+                runCatching { AnkitaApiClientHolder.cancelActive() }
+            },
+            clearPersistentData = clearPersistentData,
+            isHistoryCleared = isHistoryCleared
+        )
+    }
+
+    suspend fun executeRevoke(
+        clearPersistentHistory: () -> Boolean
+    ): RevokeExecutionOutcome<Boolean> = executeRevoke(
+        clearPersistentData = clearPersistentHistory,
+        isHistoryCleared = { it }
+    )
+
+    /**
+     * Compatibility shim that closes [sharedRevokeGate], invalidates active work, and waits for
+     * already-entered writes **without** reopening the gate. Migrate callers to [executeRevoke].
+     */
+    @Deprecated(
+        message = "Use executeRevoke() so the fail-closed revoke gate spans drain and persistent clear.",
+        replaceWith = ReplaceWith("executeRevoke(clearPersistentData, isHistoryCleared)")
+    )
+    suspend fun resetForRevokeAndAwaitWrites() {
+        val ticket = sharedRevokeGate.beginRevoke()
+        val controller = instance
+        controller?.invalidateAfterGateClosed()
+        runCatching { AnkitaApiClientHolder.cancelActive() }
+        sharedRevokeGate.drainWithoutReopening(Dispatchers.IO, ticket)
     }
 
     fun shutdown() {

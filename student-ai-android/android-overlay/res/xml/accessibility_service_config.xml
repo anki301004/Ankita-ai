@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Internal AccessibilityService configuration for ANKITA Student AI Assistant:
+    - android:canPerformGestures="true": Required for dispatchGesture() (tap, swipe, scroll).
+    - android:canRetrieveWindowContent="true": Allows reading active screen node metadata when authorized.
+    - Guarded at runtime by AccessibilityActionGuard (blocks passwords, OTP, banking/payment, permission dialogs).
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewClicked|typeViewScrolled"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows|flagReportViewIds"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="100"
+    android:settingsActivity="com.ankita.studentaiassistant.MainActivity" />

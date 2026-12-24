@@ -16,6 +16,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { apiFetch } from "../lib/api";
 
 type ProviderCostClass = "free_only" | "paid" | "unverified";
 type ProviderTemplateId =
@@ -282,8 +283,8 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
       if (showSpinner) setRefreshing(true);
       try {
         const [statusRes, authRes] = await Promise.all([
-          fetch("/api/providers/status", { cache: "no-store" }),
-          fetch("/api/providers/admin/state", { cache: "no-store" }),
+          apiFetch("/api/providers/status", { cache: "no-store" }),
+          apiFetch("/api/providers/admin/state", { cache: "no-store" }),
         ]);
         if (statusRes.ok) {
           setSnapshot((await statusRes.json()) as Snapshot);
@@ -354,7 +355,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
     try {
       const endpoint =
         adminMode === "needs_setup" ? "/api/providers/admin/claim" : "/api/providers/admin/login";
-      const res = await fetch(endpoint, {
+      const res = await apiFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password: clean }),
@@ -381,7 +382,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
 
   const handleLogout = async () => {
     if (adminToken) {
-      await fetch("/api/providers/admin/logout", {
+      await apiFetch("/api/providers/admin/logout", {
         method: "POST",
         headers: { Authorization: `Bearer ${adminToken}` },
       }).catch(() => undefined);
@@ -401,7 +402,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
   ): Promise<boolean> => {
     if (!requireUnlocked()) return false;
     try {
-      const res = await fetch(`/api/providers/${encodeURIComponent(id)}`, {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(id)}`, {
         method: "PATCH",
         headers: authHeaders(),
         body: JSON.stringify(patch),
@@ -423,7 +424,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
   const handleReorder = async (orderedIds: string[]) => {
     if (!requireUnlocked()) return;
     try {
-      const res = await fetch("/api/providers/reorder", {
+      const res = await apiFetch("/api/providers/reorder", {
         method: "POST",
         headers: authHeaders(),
         body: JSON.stringify({ orderedIds }),
@@ -474,7 +475,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
     setTestingId(id);
     setTestingKeyId(keyId || null);
     try {
-      const res = await fetch(`/api/providers/${encodeURIComponent(id)}/test`, {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(id)}/test`, {
         method: "POST",
         headers: authHeaders(),
         body: JSON.stringify(keyId ? { keyId } : {}),
@@ -501,7 +502,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
       return;
     }
     try {
-      const res = await fetch(`/api/providers/${encodeURIComponent(providerId)}/keys`, {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(providerId)}/keys`, {
         method: "POST",
         headers: authHeaders(),
         body: JSON.stringify({ label: newKeyLabel.trim() || undefined, apiKey: newKeyValue.trim() }),
@@ -528,7 +529,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
   ) => {
     if (!requireUnlocked()) return;
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}`,
         {
           method: "PATCH",
@@ -553,7 +554,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
   const handleDeleteKey = async (providerId: string, keyId: string) => {
     if (!requireUnlocked()) return;
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}`,
         {
           method: "DELETE",
@@ -585,7 +586,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
     const parsedPriority = Number(addPriority);
 
     try {
-      const res = await fetch("/api/providers", {
+      const res = await apiFetch("/api/providers", {
         method: "POST",
         headers: authHeaders(),
         body: JSON.stringify({
@@ -654,7 +655,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
   const handleDeleteCustom = async (id: string, name: string) => {
     if (!requireUnlocked()) return;
     try {
-      const res = await fetch(`/api/providers/${encodeURIComponent(id)}`, {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(id)}`, {
         method: "DELETE",
         headers: authHeaders(),
       });
@@ -673,7 +674,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
   const handlePolicySubmit = async (targetFreeOnly: boolean) => {
     if (!requireUnlocked()) return;
     try {
-      const res = await fetch("/api/providers/policy", {
+      const res = await apiFetch("/api/providers/policy", {
         method: "POST",
         headers: authHeaders(),
         body: JSON.stringify({
@@ -707,7 +708,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
     if (!requireUnlocked()) return;
     setVerifyingOr(true);
     try {
-      const res = await fetch("/api/providers/openrouter/verify-models", {
+      const res = await apiFetch("/api/providers/openrouter/verify-models", {
         method: "POST",
         headers: authHeaders(),
       });
@@ -735,7 +736,7 @@ export function ApiManagerView({ onNotify }: ApiManagerViewProps) {
   const handleClearLogs = async () => {
     if (!requireUnlocked()) return;
     try {
-      const res = await fetch("/api/providers/logs/clear", {
+      const res = await apiFetch("/api/providers/logs/clear", {
         method: "POST",
         headers: authHeaders(),
       });

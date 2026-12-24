@@ -58,8 +58,8 @@ interface UseWakeWordOptions {
 /**
  * Browser foreground wake-word listener for "Hey ANKITA" / "Ankita" / "अंकिता".
  * NOTE: Uses the browser Web Speech API (requires active tab & internet in Chrome).
- * True offline/background wake word belongs in the native Android companion's
- * WakeWordEngine (openWakeWord / Sherpa-ONNX KWS).
+ * True offline/background wake word belongs in the internal Android APK's
+ * WakeWordService / WakeWordEngine (openWakeWord / Sherpa-ONNX KWS).
  * Automatically pauses while Ankita is speaking or Live Voice is active and applies
  * a post-TTS cooldown so she never triggers from her own speaker output.
  */

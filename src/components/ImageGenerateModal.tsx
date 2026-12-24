@@ -14,6 +14,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
+import { apiFetch } from "../lib/api";
 
 export interface GeneratedImageItem {
   id: string;
@@ -148,7 +149,7 @@ export function ImageGenerateModal({
     setGenerating(true);
 
     try {
-      const res = await fetch("/api/image/generate", {
+      const res = await apiFetch("/api/image/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -202,7 +203,7 @@ export function ImageGenerateModal({
     setError(null);
     setEnhancing(true);
     try {
-      const res = await fetch("/api/image/enhance", {
+      const res = await apiFetch("/api/image/enhance", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: clean, style }),

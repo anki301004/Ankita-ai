@@ -42,6 +42,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
+import { apiFetch } from "../lib/api";
 import { AnkitaOrb } from "./AnkitaOrb";
 import { PipelineTraceBar } from "./PipelineTraceBar";
 import { AI_AGENTS, getAgentById, suggestAgentForMessage } from "../lib/agents";
@@ -561,7 +562,7 @@ export function ChatView({
           void (async () => {
             try {
               const audioBase64 = await blobToBase64(blob);
-              const res = await fetch("/api/transcribe", {
+              const res = await apiFetch("/api/transcribe", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({

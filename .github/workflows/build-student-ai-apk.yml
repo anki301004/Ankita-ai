@@ -2,6 +2,20 @@ name: Build ANKITA Student AI Assistant APK (Capacitor)
 
 on:
   workflow_dispatch:
+    inputs:
+      build_mode:
+        description: "Build mode: production requires an HTTPS backend URL; local-dev permits empty or HTTP URLs."
+        required: true
+        type: choice
+        default: production
+        options:
+          - production
+          - local-dev
+      api_base_url:
+        description: "Optional backend base URL override (defaults to repository variable VITE_API_BASE_URL). Do not put API keys here."
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -55,15 +69,70 @@ jobs:
           java -version
           echo "Verified Android SDK at $SDK_DIR (platform-tools, platforms/android-35, build-tools/35.0.0)"
 
+      - name: Validate and resolve VITE_API_BASE_URL
+        shell: bash
+        env:
+          INPUT_BUILD_MODE: ${{ inputs.build_mode || 'production' }}
+          INPUT_API_BASE_URL: ${{ inputs.api_base_url || '' }}
+          VAR_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || '' }}
+        run: |
+          set -euo pipefail
+          BUILD_MODE="${INPUT_BUILD_MODE}"
+          RAW_URL="${INPUT_API_BASE_URL}"
+          if [ -z "${RAW_URL// /}" ]; then
+            RAW_URL="${VAR_API_BASE_URL}"
+          fi
+          # Trim leading/trailing whitespace
+          RAW_URL="$(printf '%s' "$RAW_URL" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          # Strip trailing slashes
+          NORMALIZED_URL="$(printf '%s' "$RAW_URL" | sed -e 's:/*$::')"
+
+          if [ "$BUILD_MODE" = "production" ]; then
+            if [ -z "$NORMALIZED_URL" ]; then
+              echo "::error::Production APK build requires a backend URL. Set repository variable VITE_API_BASE_URL or pass the api_base_url workflow input (or explicitly select build_mode=local-dev)."
+              exit 1
+            fi
+            if ! [[ "$NORMALIZED_URL" =~ ^https://[^[:space:]/?#@]+(:[0-9]+)?(/[^[:space:]?#]*)?$ ]]; then
+              echo "::error::Invalid production VITE_API_BASE_URL. It must be an HTTPS origin/path without credentials, query string, or fragment."
+              exit 1
+            fi
+            echo "Resolved production VITE_API_BASE_URL=$NORMALIZED_URL"
+          elif [ "$BUILD_MODE" = "local-dev" ]; then
+            if [ -n "$NORMALIZED_URL" ] && ! [[ "$NORMALIZED_URL" =~ ^https?://[^[:space:]/?#@]+(:[0-9]+)?(/[^[:space:]?#]*)?$ ]]; then
+              echo "::error::Invalid local-dev VITE_API_BASE_URL. Leave empty for relative URLs or provide a valid http(s):// URL without credentials, query string, or fragment."
+              exit 1
+            fi
+            if [ -z "$NORMALIZED_URL" ]; then
+              echo "::warning::local-dev build selected with empty VITE_API_BASE_URL; backend-dependent features will use relative /api/* URLs and will not reach a remote server inside the APK."
+            else
+              echo "Resolved local-dev VITE_API_BASE_URL=$NORMALIZED_URL"
+            fi
+          else
+            echo "::error::Unsupported build_mode '$BUILD_MODE'. Expected 'production' or 'local-dev'."
+            exit 1
+          fi
+
+          echo "RESOLVED_BUILD_MODE=$BUILD_MODE" >> "$GITHUB_ENV"
+          echo "VITE_API_BASE_URL=$NORMALIZED_URL" >> "$GITHUB_ENV"
+
       - name: Build original root React/Vite web application
         shell: bash
+        env:
+          VITE_API_BASE_URL: ${{ env.VITE_API_BASE_URL }}
         run: |
           set -euo pipefail
           # Root repository currently has no package-lock.json, so use npm install.
           npm install --no-audit --no-fund
           npm run build
           test -s dist/index.html || { echo "::error::Vite build did not produce non-empty dist/index.html"; exit 1; }
-          echo "Verified root Vite build output at dist/index.html"
+          if [ "${RESOLVED_BUILD_MODE}" = "production" ]; then
+            grep -rqF "${VITE_API_BASE_URL}" dist/assets || {
+              echo "::error::Production build output does not contain expected VITE_API_BASE_URL (${VITE_API_BASE_URL})."
+              exit 1
+            }
+            echo "Verified VITE_API_BASE_URL is embedded in dist/assets"
+          fi
+          echo "Verified root Vite build output at dist/index.html (mode=${RESOLVED_BUILD_MODE})"
 
       - name: Install Capacitor 7.6.11 wrapper dependencies
         working-directory: student-ai-android
@@ -90,32 +159,59 @@ jobs:
           }
           echo "Generated Capacitor Android project with applicationId com.ankita.studentaiassistant"
 
-      - name: Apply ANKITA launcher icons, dark bars, and permissions bridge
+      - name: Apply ANKITA launcher icons, dark bars, permissions bridge, and integrated device services
         working-directory: student-ai-android
         shell: bash
         run: |
           set -euo pipefail
           test -f android-overlay/AndroidManifest.xml
-          test -f android-overlay/java/com/ankita/studentaiassistant/MainActivity.java
-          test -f android-overlay/java/com/ankita/studentaiassistant/AnkitaPermissionsPlugin.java
           test -f android-overlay/res/values/styles.xml
+          test -f android-overlay/res/values/strings.xml
+          test -f android-overlay/res/xml/accessibility_service_config.xml
           test -d android-resources/res/mipmap-xxxhdpi
 
+          JAVA_SRC_DIR="android-overlay/java/com/ankita/studentaiassistant"
+          JAVA_DST_DIR="android/app/src/main/java/com/ankita/studentaiassistant"
+          mkdir -p "$JAVA_DST_DIR" android/app/src/main/res/values android/app/src/main/res/xml
+
+          for java_file in \
+            MainActivity.java \
+            AnkitaPermissionsPlugin.java \
+            AnkitaDevicePlugin.java \
+            AccessibilityActionGuard.java \
+            AudioFocusController.java \
+            WakeWordEngine.java \
+            FloatingVoiceOverlayController.java \
+            GestureAccessibilityService.java \
+            WakeWordService.java; do
+            test -f "$JAVA_SRC_DIR/$java_file" || { echo "::error::Missing $JAVA_SRC_DIR/$java_file"; exit 1; }
+            cp "$JAVA_SRC_DIR/$java_file" "$JAVA_DST_DIR/$java_file"
+          done
+
           cp android-overlay/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
-          mkdir -p android/app/src/main/java/com/ankita/studentaiassistant
-          cp android-overlay/java/com/ankita/studentaiassistant/MainActivity.java \
-             android/app/src/main/java/com/ankita/studentaiassistant/MainActivity.java
-          cp android-overlay/java/com/ankita/studentaiassistant/AnkitaPermissionsPlugin.java \
-             android/app/src/main/java/com/ankita/studentaiassistant/AnkitaPermissionsPlugin.java
           cp android-overlay/res/values/styles.xml android/app/src/main/res/values/styles.xml
+          cp android-overlay/res/values/strings.xml android/app/src/main/res/values/strings.xml
+          cp android-overlay/res/xml/accessibility_service_config.xml android/app/src/main/res/xml/accessibility_service_config.xml
 
           cp -r android-resources/res/* android/app/src/main/res/
           rm -f android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml
 
-          grep -q 'android.permission.RECORD_AUDIO' android/app/src/main/AndroidManifest.xml
-          grep -q 'android.permission.CAMERA' android/app/src/main/AndroidManifest.xml
-          grep -q 'android.permission.POST_NOTIFICATIONS' android/app/src/main/AndroidManifest.xml
-          echo "Applied ANKITA adaptive launcher icons, dark system bar theme, manifest permissions, and AnkitaPermissionsPlugin"
+          for req_manifest_perm in \
+            android.permission.RECORD_AUDIO \
+            android.permission.CAMERA \
+            android.permission.POST_NOTIFICATIONS \
+            android.permission.FOREGROUND_SERVICE \
+            android.permission.FOREGROUND_SERVICE_MICROPHONE \
+            android.permission.SYSTEM_ALERT_WINDOW \
+            com.android.alarm.permission.SET_ALARM; do
+            grep -q "$req_manifest_perm" android/app/src/main/AndroidManifest.xml || {
+              echo "::error::Manifest overlay missing $req_manifest_perm"
+              exit 1
+            }
+          done
+          grep -q 'GestureAccessibilityService' android/app/src/main/AndroidManifest.xml
+          grep -q 'WakeWordService' android/app/src/main/AndroidManifest.xml
+          echo "Applied ANKITA adaptive launcher icons, dark system bar theme, manifest permissions, AnkitaPermissionsPlugin, AnkitaDevicePlugin, GestureAccessibilityService, and WakeWordService"
 
       - name: Build Debug APK with Gradle
         working-directory: student-ai-android/android
@@ -171,7 +267,11 @@ jobs:
             "android.permission.RECORD_AUDIO" \
             "android.permission.MODIFY_AUDIO_SETTINGS" \
             "android.permission.CAMERA" \
-            "android.permission.POST_NOTIFICATIONS"; do
+            "android.permission.POST_NOTIFICATIONS" \
+            "android.permission.FOREGROUND_SERVICE" \
+            "android.permission.FOREGROUND_SERVICE_MICROPHONE" \
+            "android.permission.SYSTEM_ALERT_WINDOW" \
+            "com.android.alarm.permission.SET_ALARM"; do
             if ! grep -q "$req_perm" <<< "$PERMS"; then
               echo "::error::APK missing required permission: $req_perm"
               exit 1
@@ -204,7 +304,13 @@ jobs:
               echo "- **Capacitor:** \`7.6.11\`"
               echo "- **Size:** \`${APK_SIZE}\` bytes"
               echo "- **SHA-256:** \`${APK_SHA256}\`"
-              echo "- **Backend note:** No backend URL configured yet; backend-dependent features require configuration and verification."
+              echo "- **Build mode:** \`${RESOLVED_BUILD_MODE:-unknown}\`"
+              if [ -n "${VITE_API_BASE_URL:-}" ]; then
+                echo "- **Backend URL:** \`${VITE_API_BASE_URL}\`"
+                echo "- **Note:** Backend connectivity requires CORS configured on the backend for \`https://localhost\` and live end-to-end verification."
+              else
+                echo "- **Backend note:** No backend URL configured (local-dev mode); backend-dependent features require configuration and verification."
+              fi
               echo ""
             } >> "$GITHUB_STEP_SUMMARY"
           fi

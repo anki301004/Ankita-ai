@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ANKITA Student AI Assistant</string>
+    <string name="title_activity_main">ANKITA Student AI Assistant</string>
+    <string name="package_name">com.ankita.studentaiassistant</string>
+    <string name="custom_url_scheme">com.ankita.studentaiassistant</string>
+    <string name="accessibility_service_label">ANKITA Student AI Assistant — Gesture Control</string>
+    <string name="accessibility_service_description">Allows ANKITA Student AI Assistant to perform user-requested taps, swipes, scrolling, screen clicks, and safe navigation when you explicitly enable this service. Password fields, OTP/PIN prompts, banking/payment apps, and system permission dialogs are strictly blocked.</string>
+</resources>

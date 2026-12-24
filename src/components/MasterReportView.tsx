@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Sparkles,
 } from "lucide-react";
+import { apiFetch } from "../lib/api";
 import {
   collectRealDeviceMetrics,
   formatBytes,
@@ -117,7 +118,7 @@ export function MasterReportView({
     try {
       const m = await collectRealDeviceMetrics();
       setMetrics(m);
-      const res = await fetch("/api/report/synthesize", {
+      const res = await apiFetch("/api/report/synthesize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -407,7 +408,7 @@ export function MasterReportView({
               Not Exposed by Browser Sandbox
             </h2>
             <p className="mt-1 text-xs text-[#525C6E] dark:text-[#94A3B8]">
-              Rather than displaying invented numbers, the following metrics require an authorized Android native companion bridge:
+              Rather than displaying invented numbers, the following metrics require the built-in Android APK native device bridge:
             </p>
             <ul className="mt-3 list-disc space-y-1 pl-5 text-xs text-[#525C6E] dark:text-[#94A3B8]">
               {metrics.unavailableNativeMetrics.map((item) => (

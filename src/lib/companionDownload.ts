@@ -1,3 +1,5 @@
+import { resolveApiUrl } from "./api.ts";
+
 export const COMPANION_ZIP_URL = "/api/companion/download";
 export const COMPANION_ZIP_FILENAME = "ankita-gesture-companion.zip";
 
@@ -109,7 +111,7 @@ function defaultTriggerSave(blob: Blob, filename: string): void {
 export async function downloadCompanionZip(
   options: DownloadCompanionOptions = {}
 ): Promise<CompanionDownloadResult> {
-  const url = options.url ?? COMPANION_ZIP_URL;
+  const url = resolveApiUrl(options.url ?? COMPANION_ZIP_URL);
   const filename = options.filename ?? COMPANION_ZIP_FILENAME;
   const fetchFn = options.fetchImpl ?? fetch;
   const saveFn = options.triggerSave ?? defaultTriggerSave;
@@ -241,7 +243,7 @@ export type CompanionApkDownloadResult =
 export async function fetchCompanionApkStatus(
   options: { url?: string; forceRefresh?: boolean; fetchImpl?: typeof fetch } = {}
 ): Promise<CompanionApkStatus> {
-  const base = options.url ?? COMPANION_APK_STATUS_URL;
+  const base = resolveApiUrl(options.url ?? COMPANION_APK_STATUS_URL);
   const target = options.forceRefresh ? `${base}?refresh=1` : base;
   const fetchFn = options.fetchImpl ?? fetch;
 
@@ -325,7 +327,7 @@ export async function fetchCompanionApkStatus(
 export async function downloadCompanionApk(
   options: DownloadCompanionOptions & { expectedPackageId?: string } = {}
 ): Promise<CompanionApkDownloadResult> {
-  const url = options.url ?? COMPANION_APK_DOWNLOAD_URL;
+  const url = resolveApiUrl(options.url ?? COMPANION_APK_DOWNLOAD_URL);
   const filename = options.filename ?? COMPANION_APK_FILENAME;
   const expectedPkg = options.expectedPackageId ?? EXPECTED_COMPANION_PACKAGE_ID;
   const fetchFn = options.fetchImpl ?? fetch;

@@ -10,6 +10,7 @@ import {
   Search,
   Sparkles,
 } from "lucide-react";
+import { apiFetch } from "../lib/api";
 import {
   ANKITA_OFFLINE_PROMPT,
   calculateAgeOffline,
@@ -144,7 +145,7 @@ export function FreeKitView({ defaultCity = "Gaya", onSaveNote, onNotify }: Free
     setWikiLoading(true);
     setWikiError(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/free/wiki?q=${encodeURIComponent(q)}&lang=${wikiLang}`
       );
       const data = await res.json();
@@ -169,7 +170,7 @@ export function FreeKitView({ defaultCity = "Gaya", onSaveNote, onNotify }: Free
     setDictLoading(true);
     setDictError(null);
     try {
-      const res = await fetch(`/api/free/define?word=${encodeURIComponent(word)}`);
+      const res = await apiFetch(`/api/free/define?word=${encodeURIComponent(word)}`);
       const data = await res.json();
       if (!res.ok) {
         setDictResult(null);
@@ -191,7 +192,7 @@ export function FreeKitView({ defaultCity = "Gaya", onSaveNote, onNotify }: Free
     setWeatherLoading(true);
     setWeatherError(null);
     try {
-      const res = await fetch(`/api/free/weather?city=${encodeURIComponent(city)}`);
+      const res = await apiFetch(`/api/free/weather?city=${encodeURIComponent(city)}`);
       const data = await res.json();
       if (!res.ok) {
         setWeatherResult(null);

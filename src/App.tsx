@@ -72,11 +72,18 @@ import {
 import { safeEvaluateMath, tryParseLocalCommand } from "./lib/commandEngine";
 import { parseExtensionCommand } from "./lib/extensions";
 import { loadCustomGems, saveCustomGems } from "./lib/gems";
+import { apiFetch, getApiBaseUrl } from "./lib/api";
 import {
   checkCompanionBridgeStatus,
   dispatchBridgeCommand,
   fetchNativeDeviceTelemetry,
 } from "./lib/bridgeDispatch";
+import {
+  executeNativeDeviceAction,
+  getNativeDeviceStatus,
+  getNativeDeviceTelemetry,
+  isAndroidNativeDeviceAvailable,
+} from "./lib/nativeDevice";
 import {
   buildCallActionLinks,
   buildMessageActionLinks,
@@ -472,11 +479,38 @@ export default function App() {
     };
   }, []);
 
-  // Poll Android Companion bridge status (direct on-device 127.0.0.1:8765 first, then remote cloud bridge)
+  // Listen for native Android wake-word / floating orb trigger events
+  useEffect(() => {
+    const onNativeWake = () => {
+      setVoiceOpen(true);
+    };
+    window.addEventListener("ankita-wake-word", onNativeWake);
+    return () => {
+      window.removeEventListener("ankita-wake-word", onNativeWake);
+    };
+  }, []);
+
+  // Poll internal Android device plugin first, falling back to legacy bridge status on web
   useEffect(() => {
     if (!voiceOpen && activeTab !== "dashboard") return;
     let cancelled = false;
     const checkBridge = async () => {
+      if (isAndroidNativeDeviceAvailable()) {
+        const nativeSt = await getNativeDeviceStatus();
+        if (!cancelled) {
+          setBridgeOnline(nativeSt.nativeBridgeAvailable);
+          if (nativeSt.accessibilityEnabled) {
+            setLastBridgeAck((prev) =>
+              prev ?? {
+                status: "executed",
+                message: "Built-in Accessibility Service ready",
+                at: Date.now(),
+              }
+            );
+          }
+        }
+        return;
+      }
       const status = await checkCompanionBridgeStatus(bridgePairCode);
       if (!cancelled) {
         setBridgeOnline(status.online);
@@ -737,7 +771,7 @@ export default function App() {
 
     void (async () => {
       try {
-        const res = await fetch("/api/tts", {
+        const res = await apiFetch("/api/tts", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
@@ -1321,7 +1355,7 @@ export default function App() {
         .slice(0, 5)
         .map((e) => `${e.tool}: ${e.outputSummary}`);
 
-      const res = await fetch("/api/evolve/reflect", {
+      const res = await apiFetch("/api/evolve/reflect", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2106,7 +2140,7 @@ export default function App() {
           setIsStreaming(true);
           setStreamingStatus(`Deep Research: ${query.slice(0, 48)}...`);
           try {
-            const res = await fetch("/api/research/deep", {
+            const res = await apiFetch("/api/research/deep", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -2182,17 +2216,27 @@ export default function App() {
               replyText = `Ready — tap **${parsedExt.label}** below to open it.`;
             }
           } else if (parsedExt.kind === "settings") {
-            if (bridgeOnline) {
+            if (isAndroidNativeDeviceAvailable()) {
+              const res = await executeNativeDeviceAction({
+                action: "open_settings",
+                text: parsedExt.panel,
+              });
+              replyText = res.ok
+                ? `Opening **${parsedExt.panel} settings** on your Android device.`
+                : res.message;
+            } else if (bridgeOnline) {
               void dispatchBridgeCommand(bridgePairCode, {
                 action: "open_settings",
                 text: parsedExt.panel,
               });
               replyText = `Opening **${parsedExt.panel} settings** on your paired Android phone.`;
             } else {
-              replyText = `To open Android **${parsedExt.panel} settings** directly, pair **Ankita Gesture Companion** with code \`${bridgePairCode}\` (download it from the Command Center).`;
+              replyText = `Opening Android **${parsedExt.panel} settings** directly is built into the ANKITA Android APK (check **Settings → Permissions**).`;
             }
           } else if (parsedExt.kind === "device") {
-            const native = await fetchNativeDeviceTelemetry();
+            const native = isAndroidNativeDeviceAvailable()
+              ? await getNativeDeviceTelemetry()
+              : await fetchNativeDeviceTelemetry();
             if (native) {
               replyText = [
                 `**Live Device Status (${native.model} · Android ${native.androidVersion})**`,
@@ -2202,7 +2246,7 @@ export default function App() {
                 `- Network: ${native.network}`,
                 `- Screen: ${native.screen} · Torch: ${native.flashlightOn ? "ON" : "OFF"}`,
                 native.activePackage ? `- Active app: \`${native.activePackage}\`` : null,
-                `- Connection: Direct Phone Mode (127.0.0.1:8765)`,
+                `- Connection: ${isAndroidNativeDeviceAvailable() ? "Built-in Android Plugin (AnkitaDevice)" : "Direct Phone Mode (127.0.0.1:8765)"}`,
               ]
                 .filter(Boolean)
                 .join("\n");
@@ -2227,7 +2271,7 @@ export default function App() {
                 `- Network: ${online}${net}`,
                 `- Memory hint: ${mem}`,
                 `- CPU threads: ${cores}`,
-                `- Android Companion: ${bridgeOnline ? "Connected" : `Not connected (code: \`${bridgePairCode}\`)`}`,
+                `- Android Device Control: ${bridgeOnline ? "Connected" : "Built into the ANKITA Android APK (not active in browser)"}`,
                 lastBridgeAck?.message ? `- Last phone action: ${lastBridgeAck.message}` : null,
               ]
                 .filter(Boolean)
@@ -2397,7 +2441,7 @@ export default function App() {
           void (async () => {
             try {
               if (eff.type === "free_define") {
-                const r = await fetch(`/api/free/define?word=${encodeURIComponent(eff.word)}`);
+                const r = await apiFetch(`/api/free/define?word=${encodeURIComponent(eff.word)}`);
                 const d = await r.json();
                 if (!r.ok) {
                   throw new Error(d.error || "Word not found.");
@@ -2428,7 +2472,7 @@ export default function App() {
                   )
                 );
               } else if (eff.type === "free_wiki") {
-                const r = await fetch(
+                const r = await apiFetch(
                   `/api/free/wiki?q=${encodeURIComponent(eff.query)}&lang=${eff.lang}`
                 );
                 const d = await r.json();
@@ -2455,7 +2499,7 @@ export default function App() {
                 );
               } else {
                 const cityQuery = eff.city || profile.city || "Gaya";
-                const r = await fetch(`/api/free/weather?city=${encodeURIComponent(cityQuery)}`);
+                const r = await apiFetch(`/api/free/weather?city=${encodeURIComponent(cityQuery)}`);
                 const d = await r.json();
                 if (!r.ok) {
                   throw new Error(d.error || "Could not load weather.");
@@ -2655,7 +2699,7 @@ export default function App() {
     abortRef.current = controller;
 
     try {
-      const response = await fetch("/api/chat", {
+      const response = await apiFetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
@@ -3014,7 +3058,7 @@ export default function App() {
   const handleCreateFlashcards = async (msg: ChatMessage) => {
     setBusyActionId(msg.id);
     try {
-      const res = await fetch("/api/flashcards/generate", {
+      const res = await apiFetch("/api/flashcards/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -3056,7 +3100,7 @@ export default function App() {
   const handleExtractTimetable = async (msg: ChatMessage) => {
     setBusyActionId(msg.id);
     try {
-      const res = await fetch("/api/timetable/extract", {
+      const res = await apiFetch("/api/timetable/extract", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -3288,7 +3332,7 @@ export default function App() {
         typeof navExt.deviceMemory === "number" ? `Memory hint ${navExt.deviceMemory} GB` : null,
         `${pendingRem} pending reminders`,
         `${activeAlm} active alarms`,
-        bridgeOnline ? "Android Companion connected" : "Android Companion not paired",
+        bridgeOnline ? "Android device control ready" : "Android device control available in APK",
       ].filter(Boolean);
       return {
         summary: parts.join(" · "),
@@ -3309,6 +3353,16 @@ export default function App() {
 
     if (name === "open_device_settings") {
       const panel = String(args.panel || "wifi").trim().toLowerCase();
+      if (isAndroidNativeDeviceAvailable()) {
+        const res = await executeNativeDeviceAction({
+          action: "open_settings",
+          text: panel,
+        });
+        return {
+          summary: res.message,
+          response: { status: res.ok ? "android_executed" : "error", panel, message: res.message },
+        };
+      }
       if (bridgeOnline) {
         void dispatchBridgeCommand(bridgePairCode, {
           action: "open_settings",
@@ -3321,12 +3375,11 @@ export default function App() {
       }
       setActiveTab("security");
       return {
-        summary: `Opened Security & Privacy — pair Android Companion (${bridgePairCode}) to open phone ${panel} settings directly.`,
+        summary: `Opened Security & Privacy — direct ${panel} settings launch is built into the ANKITA Android APK (Settings → Permissions).`,
         response: {
-          status: "requires_android_companion",
+          status: "requires_android_apk",
           panel,
-          pairCode: bridgePairCode,
-          instruction: "Tell the user honestly that opening Android system settings directly requires Ankita Gesture Companion paired with their code.",
+          instruction: "Tell the user honestly that opening Android system settings directly is built into the ANKITA Student AI Assistant Android APK.",
         },
       };
     }
@@ -3467,6 +3520,23 @@ export default function App() {
           };
       }
 
+      if (isAndroidNativeDeviceAvailable()) {
+        const res = await executeNativeDeviceAction({
+          action: bridgeAction,
+          text: bridgeText,
+        });
+        return {
+          summary: res.ok ? `Executed on device: ${human}` : res.message,
+          response: {
+            status: res.ok ? "android_executed" : "error",
+            errorCode: res.errorCode,
+            action: act,
+            human,
+            message: res.message,
+          },
+        };
+      }
+
       if (bridgeOnline) {
         void dispatchBridgeCommand(bridgePairCode, {
           action: bridgeAction,
@@ -3479,13 +3549,12 @@ export default function App() {
       }
 
       return {
-        summary: `${human} requires Ankita Gesture Companion connected on this phone.`,
+        summary: `${human} is built into the ANKITA Android APK (enable Accessibility in Settings → Permissions for system shade/screenshot/lock).`,
         response: {
-          status: "requires_android_companion",
+          status: "requires_android_apk",
           action: act,
-          pairCode: bridgePairCode,
           instruction:
-            "Tell the user honestly that controlling hardware (flashlight, volume, screenshot, lock, notifications) requires Ankita Gesture Companion running and enabled on their Android phone.",
+            "Tell the user honestly that controlling hardware (flashlight, volume, screenshot, lock, notifications) requires the built-in Android APK permissions enabled in Settings -> Permissions.",
         },
       };
     }
@@ -3502,7 +3571,43 @@ export default function App() {
 
       setLastScreenAction({ action, x, y, text, at: Date.now() });
 
-      // 1. Direct embedded Android WebView JS bridge (if running inside companion app)
+      // 0. Internal Capacitor Android native device plugin (single-app APK)
+      if (isAndroidNativeDeviceAvailable()) {
+        const result = await executeNativeDeviceAction({
+          action,
+          x,
+          y,
+          endX,
+          endY,
+          text,
+          durationMs,
+        });
+        if (!result.ok) {
+          return {
+            summary: `[${result.errorCode}] ${result.message}`,
+            response: {
+              status: "error",
+              errorCode: result.errorCode,
+              action,
+              text,
+              message: result.message,
+            },
+          };
+        }
+        return {
+          summary: `${result.message}${reason ? ` — ${reason}` : ""}`,
+          response: {
+            status: "android_executed",
+            action,
+            x,
+            y,
+            text,
+            message: result.message,
+          },
+        };
+      }
+
+      // 1. Direct embedded Android WebView JS bridge (legacy fallback if present)
       const winBridge = (
         window as unknown as {
           AnkitaAndroid?: { performAction?: (json: string) => boolean };
@@ -3524,7 +3629,7 @@ export default function App() {
         }
       }
 
-      // 2. Paired Android Companion (direct on-device 127.0.0.1:8765 or remote cloud bridge)
+      // 2. Legacy paired bridge (direct on-device 127.0.0.1:8765 or remote cloud bridge)
       if (bridgeOnline) {
         const result = await dispatchBridgeCommand(bridgePairCode, {
           action,
@@ -3572,7 +3677,7 @@ export default function App() {
         container?.scrollBy({ top: delta, behavior: "smooth" });
         return {
           summary: `Scrolled ${action === "scroll_down" ? "down" : "up"} inside Ankita${reason ? ` (${reason})` : ""}`,
-          response: { status: "web_executed", action, note: "Scrolled active browser panel. Pair Android Companion for cross-app OS scrolling." },
+          response: { status: "web_executed", action, note: "Scrolled active browser panel. Cross-app OS scrolling is built into the ANKITA Android APK." },
         };
       }
       if (action === "press_home" || action === "press_back") {
@@ -3608,17 +3713,16 @@ export default function App() {
         };
       }
 
-      // Cross-app OS gestures require paired Android Companion
+      // Cross-app OS gestures require the built-in Android APK Accessibility Service
       return {
-        summary: `Ready to ${action}${text ? ` "${text}"` : ""}${x !== undefined && y !== undefined ? ` at (${Math.round(x * 100)}%, ${Math.round(y * 100)}%)` : ""} — pair Ankita Gesture Companion with code ${bridgePairCode} for live phone control.`,
+        summary: `Ready to ${action}${text ? ` "${text}"` : ""}${x !== undefined && y !== undefined ? ` at (${Math.round(x * 100)}%, ${Math.round(y * 100)}%)` : ""} — enable the built-in Accessibility Service in Settings → Permissions inside the ANKITA Android APK for live phone control.`,
         response: {
-          status: "requires_android_companion",
+          status: "requires_android_apk",
           action,
           x,
           y,
           text,
-          pairCode: bridgePairCode,
-          instruction: "Tell the user honestly that cross-app taps, swipes, and typing need the Ankita Gesture Companion app connected with their pair code.",
+          instruction: "Tell the user honestly that cross-app taps, swipes, and typing are built into the ANKITA Android APK and require enabling its Accessibility Service in Settings -> Permissions.",
         },
       };
     }
@@ -4845,7 +4949,9 @@ export default function App() {
               : null
           }
           bridgePairCode={bridgePairCode}
-          bridgePairUrl={typeof window !== "undefined" ? window.location.origin : ""}
+          bridgePairUrl={
+            getApiBaseUrl() || (typeof window !== "undefined" ? window.location.origin : "")
+          }
           bridgeOnline={bridgeOnline}
           lastScreenAction={lastScreenAction}
           onCopyBridgeCode={() => {
@@ -4853,7 +4959,8 @@ export default function App() {
             showToast(`Copied pair code: ${bridgePairCode}`);
           }}
           onCopyBridgeUrl={() => {
-            const url = typeof window !== "undefined" ? window.location.origin : "";
+            const url =
+              getApiBaseUrl() || (typeof window !== "undefined" ? window.location.origin : "");
             if (!url) return;
             void navigator.clipboard?.writeText(url);
             showToast(`Copied pairing URL: ${url}`);

@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  Accessibility,
+  BatteryCharging,
   Bell,
   Camera,
   ExternalLink,
   Globe,
+  Layers,
   Mic,
   Monitor,
+  Radio,
   RefreshCw,
   ShieldCheck,
   Volume2,
@@ -18,6 +22,17 @@ import {
   type RuntimePermissionKey,
   type RuntimePermissionState,
 } from "../lib/devicePermissions";
+import {
+  getNativeDeviceStatus,
+  hideNativeVoiceOverlay,
+  openNativeAccessibilitySettings,
+  openNativeBatteryOptimizationSettings,
+  openNativeOverlaySettings,
+  showNativeVoiceOverlay,
+  startNativeWakeWordService,
+  stopNativeWakeWordService,
+  type NativeDeviceStatus,
+} from "../lib/nativeDevice";
 
 interface PermissionsSectionProps {
   onNotify: (msg: string) => void;
@@ -91,6 +106,8 @@ function statusBadgeClass(state: RuntimePermissionState): string {
 
 export function PermissionsSection({ onNotify }: PermissionsSectionProps) {
   const [snapshot, setSnapshot] = useState<DevicePermissionsSnapshot | null>(null);
+  const [nativeStatus, setNativeStatus] = useState<NativeDeviceStatus | null>(null);
+  const [busyControl, setBusyControl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [requestingKey, setRequestingKey] = useState<RuntimePermissionKey | null>(null);
   const [pendingExplainKey, setPendingExplainKey] = useState<RuntimePermissionKey | null>(null);
@@ -98,8 +115,12 @@ export function PermissionsSection({ onNotify }: PermissionsSectionProps) {
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const next = await checkDevicePermissions();
+      const [next, dev] = await Promise.all([
+        checkDevicePermissions(),
+        getNativeDeviceStatus(),
+      ]);
       setSnapshot(next);
+      setNativeStatus(dev);
     } finally {
       setLoading(false);
     }
@@ -153,6 +174,34 @@ export function PermissionsSection({ onNotify }: PermissionsSectionProps) {
     const opened = await openDeviceAppSettings();
     if (!opened) {
       onNotify("Open your device or browser site settings to change blocked permissions.");
+    }
+  };
+
+  const handleToggleWakeService = async () => {
+    if (!nativeStatus?.nativeBridgeAvailable) return;
+    setBusyControl("wake");
+    try {
+      const res = nativeStatus.wakeServiceRunning
+        ? await stopNativeWakeWordService()
+        : await startNativeWakeWordService();
+      setNativeStatus(res.status);
+      onNotify(res.message);
+    } finally {
+      setBusyControl(null);
+    }
+  };
+
+  const handleToggleOverlay = async () => {
+    if (!nativeStatus?.nativeBridgeAvailable) return;
+    setBusyControl("overlay");
+    try {
+      const res = nativeStatus.overlayVisible
+        ? await hideNativeVoiceOverlay()
+        : await showNativeVoiceOverlay();
+      setNativeStatus(res.status);
+      onNotify(res.message);
+    } finally {
+      setBusyControl(null);
     }
   };
 
@@ -298,6 +347,210 @@ export function PermissionsSection({ onNotify }: PermissionsSectionProps) {
               </div>
             );
           })}
+        </div>
+      </section>
+
+      <section className="rounded-2xl border border-[#DDE2E8] bg-white p-5 dark:border-[#1E2940] dark:bg-[#0B101B]">
+        <div className="flex flex-col gap-1">
+          <h3 className="font-display text-sm font-semibold text-[#141923] dark:text-[#EDF2FA]">
+            Integrated Device Capabilities
+          </h3>
+          <p className="text-xs text-[#525C6E] dark:text-[#94A3B8]">
+            Built directly into ANKITA Student AI Assistant — no separate Companion App required.
+            {!nativeStatus?.nativeBridgeAvailable && " Available inside the Android APK."}
+          </p>
+        </div>
+
+        <div className="mt-3 divide-y divide-[#EDF0F4] dark:divide-[#1E2940]">
+          {/* Accessibility Gesture Control */}
+          <div className="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#DDE2E8] bg-[#F6F7F9] text-[#0F5C6E] dark:border-[#1E2940] dark:bg-[#121A2B] dark:text-[#22D3EE]">
+                <Accessibility className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-semibold text-[#141923] dark:text-[#EDF2FA]">
+                    Accessibility Gesture Control
+                  </p>
+                  <span
+                    className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-medium ${
+                      nativeStatus?.accessibilityEnabled
+                        ? statusBadgeClass("granted")
+                        : statusBadgeClass("prompt")
+                    }`}
+                  >
+                    {nativeStatus?.nativeBridgeAvailable
+                      ? nativeStatus.accessibilityEnabled
+                        ? "Enabled"
+                        : "Off"
+                      : "Android APK only"}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#525C6E] dark:text-[#94A3B8]">
+                  Enables taps, swipes, scrolling, and navigation. Password, OTP, banking, and permission dialogs are strictly blocked.
+                </p>
+              </div>
+            </div>
+            {nativeStatus?.nativeBridgeAvailable && (
+              <button
+                type="button"
+                onClick={() => void openNativeAccessibilitySettings()}
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-[#DDE2E8] px-3 text-xs font-medium text-[#141923] hover:border-[#0F5C6E] dark:border-[#1E2940] dark:text-[#EDF2FA] dark:hover:border-[#22D3EE]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>{nativeStatus.accessibilityEnabled ? "Manage" : "Enable"}</span>
+              </button>
+            )}
+          </div>
+
+          {/* Floating Voice Overlay */}
+          <div className="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#DDE2E8] bg-[#F6F7F9] text-[#0F5C6E] dark:border-[#1E2940] dark:bg-[#121A2B] dark:text-[#22D3EE]">
+                <Layers className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-semibold text-[#141923] dark:text-[#EDF2FA]">
+                    Floating Voice Overlay
+                  </p>
+                  <span
+                    className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-medium ${
+                      nativeStatus?.overlayVisible
+                        ? statusBadgeClass("granted")
+                        : nativeStatus?.overlayPermissionGranted
+                          ? statusBadgeClass("prompt")
+                          : statusBadgeClass("prompt")
+                    }`}
+                  >
+                    {nativeStatus?.nativeBridgeAvailable
+                      ? nativeStatus.overlayVisible
+                        ? "Visible"
+                        : nativeStatus.overlayPermissionGranted
+                          ? "Permitted (Hidden)"
+                          : "Permission needed"
+                      : "Android APK only"}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#525C6E] dark:text-[#94A3B8]">
+                  Draggable edge-snapping orb to talk, mute, pause, or reopen ANKITA from any app.
+                  <span className="ml-2 font-mono text-[10px] opacity-75">SYSTEM_ALERT_WINDOW</span>
+                </p>
+              </div>
+            </div>
+            {nativeStatus?.nativeBridgeAvailable && (
+              <div className="flex shrink-0 items-center gap-2">
+                {!nativeStatus.overlayPermissionGranted ? (
+                  <button
+                    type="button"
+                    onClick={() => void openNativeOverlaySettings()}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#DDE2E8] px-3 text-xs font-medium text-[#141923] hover:border-[#0F5C6E] dark:border-[#1E2940] dark:text-[#EDF2FA] dark:hover:border-[#22D3EE]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Allow Overlay</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyControl === "overlay"}
+                    onClick={() => void handleToggleOverlay()}
+                    className="inline-flex min-h-[34px] items-center rounded-lg bg-[#0F5C6E] px-3 text-xs font-semibold text-white hover:bg-[#0B4654] disabled:opacity-60 dark:bg-[#22D3EE] dark:text-[#05070D] dark:hover:bg-[#67E8F9]"
+                  >
+                    {nativeStatus.overlayVisible ? "Hide Orb" : "Show Orb"}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Background Wake Word */}
+          <div className="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#DDE2E8] bg-[#F6F7F9] text-[#0F5C6E] dark:border-[#1E2940] dark:bg-[#121A2B] dark:text-[#22D3EE]">
+                <Radio className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-semibold text-[#141923] dark:text-[#EDF2FA]">
+                    Background Wake Word Service
+                  </p>
+                  <span
+                    className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-medium ${
+                      nativeStatus?.wakeServiceRunning
+                        ? statusBadgeClass("granted")
+                        : statusBadgeClass("prompt")
+                    }`}
+                  >
+                    {nativeStatus?.nativeBridgeAvailable
+                      ? nativeStatus.wakeServiceRunning
+                        ? nativeStatus.wakeModelInstalled
+                          ? "Active (Model Present)"
+                          : "Standby (No Model)"
+                        : "Stopped"
+                      : "Android APK only"}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#525C6E] dark:text-[#94A3B8]">
+                  {nativeStatus?.nativeBridgeAvailable
+                    ? nativeStatus.wakeStatusMessage
+                    : "Local foreground standby service ready for offline hey_ankita.onnx model (no cloud audio uploads)."}
+                </p>
+              </div>
+            </div>
+            {nativeStatus?.nativeBridgeAvailable && (
+              <button
+                type="button"
+                disabled={busyControl === "wake"}
+                onClick={() => void handleToggleWakeService()}
+                className="inline-flex min-h-[34px] shrink-0 items-center rounded-lg bg-[#0F5C6E] px-3 text-xs font-semibold text-white hover:bg-[#0B4654] disabled:opacity-60 dark:bg-[#22D3EE] dark:text-[#05070D] dark:hover:bg-[#67E8F9]"
+              >
+                {nativeStatus.wakeServiceRunning ? "Stop" : "Start"}
+              </button>
+            )}
+          </div>
+
+          {/* Battery Optimization */}
+          <div className="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#DDE2E8] bg-[#F6F7F9] text-[#0F5C6E] dark:border-[#1E2940] dark:bg-[#121A2B] dark:text-[#22D3EE]">
+                <BatteryCharging className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-semibold text-[#141923] dark:text-[#EDF2FA]">
+                    Battery Optimization
+                  </p>
+                  <span
+                    className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-medium ${
+                      nativeStatus?.batteryOptimizationIgnored
+                        ? statusBadgeClass("granted")
+                        : statusBadgeClass("prompt")
+                    }`}
+                  >
+                    {nativeStatus?.nativeBridgeAvailable
+                      ? nativeStatus.batteryOptimizationIgnored
+                        ? "Unrestricted"
+                        : "Optimized"
+                      : "Android APK only"}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#525C6E] dark:text-[#94A3B8]">
+                  Optional: allow unrestricted background use so the floating orb and voice standby aren&apos;t killed by Android Doze.
+                </p>
+              </div>
+            </div>
+            {nativeStatus?.nativeBridgeAvailable && (
+              <button
+                type="button"
+                onClick={() => void openNativeBatteryOptimizationSettings()}
+                className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-lg border border-[#DDE2E8] px-3 text-xs font-medium text-[#141923] hover:border-[#0F5C6E] dark:border-[#1E2940] dark:text-[#EDF2FA] dark:hover:border-[#22D3EE]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>Settings</span>
+              </button>
+            )}
+          </div>
         </div>
       </section>
 

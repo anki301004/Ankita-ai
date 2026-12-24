@@ -11,6 +11,7 @@ import {
   Square,
   Upload,
 } from "lucide-react";
+import { apiFetch } from "../lib/api";
 
 interface VisionElement {
   label: string;
@@ -259,7 +260,7 @@ export function VisionControlView({
     setAnalyzing(true);
     setError(null);
     try {
-      const res = await fetch("/api/vision/analyze", {
+      const res = await apiFetch("/api/vision/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -335,7 +336,7 @@ export function VisionControlView({
         <div className="flex items-start gap-3 rounded-xl border border-[#DDE2E8] bg-white px-4 py-3 text-xs text-[#525C6E] dark:border-[#1E2940] dark:bg-[#0B101B] dark:text-[#94A3B8]">
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#7C3AED] dark:text-[#C084FC]" />
           <p>
-            Web apps use authorized browser screen sharing (<span className="font-mono">getDisplayMedia</span>), camera, and uploads with Gemini Vision OCR. Direct OS taps, swipes, long-press, back/home, and app switching require a permitted Android companion app using MediaProjection, ML Kit, and Accessibility Services — Ankita never bypasses device security.
+            Web apps use authorized browser screen sharing (<span className="font-mono">getDisplayMedia</span>), camera, and uploads with Gemini Vision OCR. Direct OS taps, swipes, long-press, back/home, and app switching are built directly into the Android APK using its internal Accessibility Service (enable it in Settings &rarr; Permissions) — Ankita never bypasses device security.
           </p>
         </div>
 

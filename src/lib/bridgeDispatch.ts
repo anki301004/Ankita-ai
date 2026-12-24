@@ -1,3 +1,5 @@
+import { apiFetch } from "./api.ts";
+
 const LOCAL_BRIDGE_URL = "http://127.0.0.1:8765";
 const LOCAL_PING_TIMEOUT_MS = 1500;
 const LOCAL_EXECUTE_TIMEOUT_MS = 4500;
@@ -174,7 +176,7 @@ export async function checkCompanionBridgeStatus(
   }
 
   try {
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/bridge/status?pairCode=${encodeURIComponent(pairCode)}`
     );
     if (!res.ok) {
@@ -284,7 +286,7 @@ export async function dispatchBridgeCommand(
   }
 
   try {
-    const res = await fetch("/api/bridge/enqueue", {
+    const res = await apiFetch("/api/bridge/enqueue", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pairCode, ...command }),

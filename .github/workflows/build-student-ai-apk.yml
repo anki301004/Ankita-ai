@@ -1,4 +1,3 @@
-
 name: Build ANKITA Student AI Assistant APK (Capacitor)
 
 on:
@@ -19,11 +18,14 @@ jobs:
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
+          # Node 22 satisfies @capacitor/cli@7.6.11 (>=20.0.0) and vite@8.3.0 (^20.19.0 || >=22.12.0).
           node-version: "22"
 
       - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v4
         with:
+          # @capacitor/android@7.6.11 hardcodes JavaVersion.VERSION_21 in capacitor/build.gradle.
+          # Compiling with JDK 17 fails with "error: invalid source release: 21".
           distribution: temurin
           java-version: "21"
 
@@ -40,25 +42,28 @@ jobs:
           set -euo pipefail
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -z "$SDK_DIR" ] || [ ! -d "$SDK_DIR" ]; then
-            echo "::error::Android SDK directory not found"
+            echo "::error::Android SDK directory not found (ANDROID_HOME='${ANDROID_HOME:-<unset>}', ANDROID_SDK_ROOT='${ANDROID_SDK_ROOT:-<unset>}')"
             exit 1
           fi
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-          test -d "$SDK_DIR/platform-tools"
-          test -d "$SDK_DIR/platforms/android-35"
-          test -d "$SDK_DIR/build-tools/35.0.0"
+          test -d "$SDK_DIR/platform-tools" || { echo "::error::Missing $SDK_DIR/platform-tools"; exit 1; }
+          test -d "$SDK_DIR/platforms/android-35" || { echo "::error::Missing $SDK_DIR/platforms/android-35"; exit 1; }
+          test -d "$SDK_DIR/build-tools/35.0.0" || { echo "::error::Missing $SDK_DIR/build-tools/35.0.0"; exit 1; }
           node -v
           npm -v
           java -version
+          echo "Verified Android SDK at $SDK_DIR (platform-tools, platforms/android-35, build-tools/35.0.0)"
 
       - name: Build original root React/Vite web application
         shell: bash
         run: |
           set -euo pipefail
+          # Root repository currently has no package-lock.json, so use npm install.
           npm install --no-audit --no-fund
           npm run build
-          test -s dist/index.html
+          test -s dist/index.html || { echo "::error::Vite build did not produce non-empty dist/index.html"; exit 1; }
+          echo "Verified root Vite build output at dist/index.html"
 
       - name: Install Capacitor 7.6.11 wrapper dependencies
         working-directory: student-ai-android
@@ -80,9 +85,37 @@ jobs:
           npx cap add android
           npx cap sync android
           grep -q 'applicationId "com.ankita.studentaiassistant"' android/app/build.gradle || {
-            echo "::error::Unexpected applicationId"
+            echo "::error::Generated android/app/build.gradle does not contain expected applicationId com.ankita.studentaiassistant"
             exit 1
           }
+          echo "Generated Capacitor Android project with applicationId com.ankita.studentaiassistant"
+
+      - name: Apply ANKITA launcher icons, dark bars, and permissions bridge
+        working-directory: student-ai-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f android-overlay/AndroidManifest.xml
+          test -f android-overlay/java/com/ankita/studentaiassistant/MainActivity.java
+          test -f android-overlay/java/com/ankita/studentaiassistant/AnkitaPermissionsPlugin.java
+          test -f android-overlay/res/values/styles.xml
+          test -d android-resources/res/mipmap-xxxhdpi
+
+          cp android-overlay/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/java/com/ankita/studentaiassistant
+          cp android-overlay/java/com/ankita/studentaiassistant/MainActivity.java \
+             android/app/src/main/java/com/ankita/studentaiassistant/MainActivity.java
+          cp android-overlay/java/com/ankita/studentaiassistant/AnkitaPermissionsPlugin.java \
+             android/app/src/main/java/com/ankita/studentaiassistant/AnkitaPermissionsPlugin.java
+          cp android-overlay/res/values/styles.xml android/app/src/main/res/values/styles.xml
+
+          cp -r android-resources/res/* android/app/src/main/res/
+          rm -f android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml
+
+          grep -q 'android.permission.RECORD_AUDIO' android/app/src/main/AndroidManifest.xml
+          grep -q 'android.permission.CAMERA' android/app/src/main/AndroidManifest.xml
+          grep -q 'android.permission.POST_NOTIFICATIONS' android/app/src/main/AndroidManifest.xml
+          echo "Applied ANKITA adaptive launcher icons, dark system bar theme, manifest permissions, and AnkitaPermissionsPlugin"
 
       - name: Build Debug APK with Gradle
         working-directory: student-ai-android/android
@@ -103,35 +136,47 @@ jobs:
           META_FILE="ankita-student-ai-debug.apk.metadata.txt"
 
           if [ ! -s "$SRC_APK" ]; then
-            echo "::error::Debug APK missing or empty"
+            echo "::error::Debug APK missing or empty at $SRC_APK"
             exit 1
           fi
 
           cp "$SRC_APK" "$OUT_APK"
           unzip -t "$OUT_APK" > /dev/null
 
-          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
-          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-
-          test -x "$AAPT2"
-          test -x "$APKSIGNER"
+          AAPT2="${ANDROID_HOME:?ANDROID_HOME is not set}/build-tools/35.0.0/aapt2"
+          APKSIGNER="${ANDROID_HOME:?ANDROID_HOME is not set}/build-tools/35.0.0/apksigner"
+          test -x "$AAPT2" || { echo "::error::aapt2 not found or not executable at $AAPT2"; exit 1; }
+          test -x "$APKSIGNER" || { echo "::error::apksigner not found or not executable at $APKSIGNER"; exit 1; }
 
           BADGING="$("$AAPT2" dump badging "$OUT_APK")"
+          head -n 8 <<< "$BADGING"
 
           if ! grep -q "package: name='com.ankita.studentaiassistant'" <<< "$BADGING"; then
-            echo "::error::Unexpected APK package ID"
+            echo "::error::Unexpected APK package ID — expected com.ankita.studentaiassistant"
             exit 1
           fi
-
           if grep -q "com.ankita.companion" <<< "$BADGING"; then
-            echo "::error::Unexpected Companion package ID"
+            echo "::error::APK unexpectedly references Companion package ID com.ankita.companion"
+            exit 1
+          fi
+          if ! grep -q "application-label:'ANKITA Student AI Assistant'" <<< "$BADGING"; then
+            echo "::error::Unexpected APK application label — expected 'ANKITA Student AI Assistant'"
             exit 1
           fi
 
-          if ! grep -q "application-label:'ANKITA Student AI Assistant'" <<< "$BADGING"; then
-            echo "::error::Unexpected application label"
-            exit 1
-          fi
+          PERMS="$("$AAPT2" dump permissions "$OUT_APK")"
+          echo "$PERMS"
+          for req_perm in \
+            "android.permission.INTERNET" \
+            "android.permission.RECORD_AUDIO" \
+            "android.permission.MODIFY_AUDIO_SETTINGS" \
+            "android.permission.CAMERA" \
+            "android.permission.POST_NOTIFICATIONS"; do
+            if ! grep -q "$req_perm" <<< "$PERMS"; then
+              echo "::error::APK missing required permission: $req_perm"
+              exit 1
+            fi
+          done
 
           "$APKSIGNER" verify --verbose "$OUT_APK"
 
@@ -139,7 +184,6 @@ jobs:
           APK_SHA256="$(sha256sum "$OUT_APK" | awk '{print $1}')"
 
           printf '%s  %s\n' "$APK_SHA256" "$OUT_APK" > "$SHA_FILE"
-
           {
             echo "file=$OUT_APK"
             echo "package=com.ankita.studentaiassistant"
@@ -149,18 +193,19 @@ jobs:
             echo "sha256=$APK_SHA256"
           } > "$META_FILE"
 
-          echo "Verified $OUT_APK: $APK_SHA256"
-
+          echo "Verified $OUT_APK: package=com.ankita.studentaiassistant size=${APK_SIZE}B sha256=$APK_SHA256"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             {
               echo "### ANKITA Student AI Assistant Debug APK Verification"
-              echo "- **File:** $OUT_APK"
-              echo "- **Package:** com.ankita.studentaiassistant"
-              echo "- **Label:** ANKITA Student AI Assistant"
-              echo "- **Capacitor:** 7.6.11"
-              echo "- **Size:** ${APK_SIZE} bytes"
-              echo "- **SHA-256:** $APK_SHA256"
-              echo "- **Backend note:** Backend URL is not configured yet."
+              echo ""
+              echo "- **File:** \`$OUT_APK\`"
+              echo "- **Package:** \`com.ankita.studentaiassistant\`"
+              echo "- **Label:** \`ANKITA Student AI Assistant\`"
+              echo "- **Capacitor:** \`7.6.11\`"
+              echo "- **Size:** \`${APK_SIZE}\` bytes"
+              echo "- **SHA-256:** \`${APK_SHA256}\`"
+              echo "- **Backend note:** No backend URL configured yet; backend-dependent features require configuration and verification."
+              echo ""
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 

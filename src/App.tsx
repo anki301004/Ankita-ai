@@ -3857,7 +3857,7 @@ export default function App() {
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-[#F6F7F9] text-[#141923] dark:bg-[#05070D] dark:text-[#EDF2FA]">
       {/* Top Bar — Strict 3-zone contract on desktop, compact 52px on mobile */}
-      <header className="flex h-[52px] shrink-0 items-center justify-between gap-4 border-b border-[#DDE2E8] bg-white px-4 dark:border-[#1E2940] dark:bg-[#0B101B] md:h-[60px] md:gap-6 md:px-6">
+      <header className="flex min-h-[52px] shrink-0 items-center justify-between gap-4 border-b border-[#DDE2E8] bg-white px-4 pt-safe dark:border-[#1E2940] dark:bg-[#0B101B] md:min-h-[60px] md:gap-6 md:px-6">
         <a
           href="#dashboard"
           onClick={(e) => {

@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -z "$SDK_DIR" ] || [ ! -d "$SDK_DIR" ]; then
-            echo "::error::Android SDK directory not found (ANDROID_HOME='$ANDROID_HOME', ANDROID_SDK_ROOT='$ANDROID_SDK_ROOT')"
+            echo "::error::Android SDK directory not found (ANDROID_HOME='${ANDROID_HOME:-<unset>}', ANDROID_SDK_ROOT='${ANDROID_SDK_ROOT:-<unset>}')"
             exit 1
           fi
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
@@ -143,8 +143,8 @@ jobs:
           cp "$SRC_APK" "$OUT_APK"
           unzip -t "$OUT_APK" > /dev/null
 
-          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
-          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          AAPT2="${ANDROID_HOME:?ANDROID_HOME is not set}/build-tools/35.0.0/aapt2"
+          APKSIGNER="${ANDROID_HOME:?ANDROID_HOME is not set}/build-tools/35.0.0/apksigner"
           test -x "$AAPT2" || { echo "::error::aapt2 not found or not executable at $AAPT2"; exit 1; }
           test -x "$APKSIGNER" || { echo "::error::apksigner not found or not executable at $APKSIGNER"; exit 1; }
 

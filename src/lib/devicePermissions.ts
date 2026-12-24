@@ -1,3 +1,5 @@
+import { Capacitor, registerPlugin } from "@capacitor/core";
+
 export type RuntimePermissionKey = "microphone" | "camera" | "notifications";
 
 export type RuntimePermissionState =
@@ -19,40 +21,33 @@ export interface DevicePermissionsSnapshot {
   checkedAt: number;
 }
 
+interface AnkitaPermissionsPayload {
+  platform?: string;
+  sdkInt?: number;
+  microphone?: string;
+  camera?: string;
+  notifications?: string;
+  modifyAudioSettings?: string;
+  internet?: string;
+}
+
 interface AnkitaPermissionsNativePlugin {
-  checkStatus(): Promise<{
-    platform?: string;
-    sdkInt?: number;
-    microphone?: string;
-    camera?: string;
-    notifications?: string;
-    modifyAudioSettings?: string;
-    internet?: string;
-  }>;
-  requestPermission(options: { permission: RuntimePermissionKey }): Promise<{
-    platform?: string;
-    sdkInt?: number;
-    microphone?: string;
-    camera?: string;
-    notifications?: string;
-    modifyAudioSettings?: string;
-    internet?: string;
-  }>;
+  checkStatus(): Promise<AnkitaPermissionsPayload>;
+  requestPermission(options: {
+    permission: RuntimePermissionKey;
+  }): Promise<AnkitaPermissionsPayload>;
   openAppSettings(): Promise<{ opened?: boolean }>;
 }
 
-interface CapacitorGlobal {
-  isNativePlatform?: () => boolean;
-  getPlatform?: () => string;
-  Plugins?: {
-    AnkitaPermissions?: AnkitaPermissionsNativePlugin;
-  };
-}
+const AnkitaPermissions =
+  registerPlugin<AnkitaPermissionsNativePlugin>("AnkitaPermissions");
 
-function getNativePlugin(): AnkitaPermissionsNativePlugin | null {
-  if (typeof window === "undefined") return null;
-  const cap = (window as unknown as { Capacitor?: CapacitorGlobal }).Capacitor;
-  return cap?.Plugins?.AnkitaPermissions ?? null;
+function isNativeAndroid(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Capacitor.isNativePlatform() &&
+    Capacitor.getPlatform() === "android"
+  );
 }
 
 function normalizeState(value: unknown): RuntimePermissionState {
@@ -64,7 +59,7 @@ function normalizeState(value: unknown): RuntimePermissionState {
 }
 
 function mapNativePayload(
-  payload: Awaited<ReturnType<AnkitaPermissionsNativePlugin["checkStatus"]>>
+  payload: AnkitaPermissionsPayload
 ): DevicePermissionsSnapshot {
   return {
     platform: "android",
@@ -104,14 +99,13 @@ function queryWebNotificationPermission(): RuntimePermissionState {
 }
 
 export function isAndroidNativePermissionsAvailable(): boolean {
-  return getNativePlugin() !== null;
+  return isNativeAndroid();
 }
 
 export async function checkDevicePermissions(): Promise<DevicePermissionsSnapshot> {
-  const native = getNativePlugin();
-  if (native) {
+  if (isNativeAndroid()) {
     try {
-      const payload = await native.checkStatus();
+      const payload = await AnkitaPermissions.checkStatus();
       return mapNativePayload(payload);
     } catch {
       // Fall through to browser checks if native plugin call fails unexpectedly.
@@ -139,9 +133,8 @@ export async function checkDevicePermissions(): Promise<DevicePermissionsSnapsho
 export async function requestDevicePermission(
   permission: RuntimePermissionKey
 ): Promise<DevicePermissionsSnapshot> {
-  const native = getNativePlugin();
-  if (native) {
-    const payload = await native.requestPermission({ permission });
+  if (isNativeAndroid()) {
+    const payload = await AnkitaPermissions.requestPermission({ permission });
     return mapNativePayload(payload);
   }
 
@@ -175,10 +168,9 @@ export async function requestDevicePermission(
 }
 
 export async function openDeviceAppSettings(): Promise<boolean> {
-  const native = getNativePlugin();
-  if (!native) return false;
+  if (!isNativeAndroid()) return false;
   try {
-    const res = await native.openAppSettings();
+    const res = await AnkitaPermissions.openAppSettings();
     return Boolean(res.opened);
   } catch {
     return false;

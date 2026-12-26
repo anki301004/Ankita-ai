@@ -1,0 +1,25 @@
+# Secrets and local environment files (NEVER include in Docker image)
+.ankita-secrets/
+.env
+.env.*
+
+# Dependencies and generated build output (rebuilt inside builder stage)
+node_modules/
+dist/
+build/
+coverage/
+
+# Native Android wrapper, tests, and version control metadata
+student-ai-android/
+tests/
+.git/
+.github/
+.aistudio/
+docs/
+
+# Misc local artifacts
+*.log
+*.apk
+*.sha256
+.DS_Store
+Thumbs.db

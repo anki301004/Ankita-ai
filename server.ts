@@ -49,6 +49,13 @@ import {
   detectSpokenLanguage,
   type DetectedVoiceLang,
 } from "./src/lib/voiceCommands.ts";
+import {
+  SlidingWindowRateLimiter,
+  WebSocketConnectionLimiter,
+  createHttpRateLimitMiddleware,
+  extractClientIp,
+  resolveAiRateLimitConfig,
+} from "./src/server/rateLimit.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1732,9 +1739,15 @@ function formatApiError(err: unknown): { status: number; message: string } {
 }
 
 const app = express();
-
 const ORIGIN_POLICY_CONFIG = createOriginPolicyConfig(process.env);
+const RATE_LIMIT_CONFIG = resolveAiRateLimitConfig(process.env);
 
+// Cloud Run sits behind a single Google Frontend proxy hop (configurable via RATE_LIMIT_TRUST_PROXY_HOPS).
+// Setting trust proxy enables Express to resolve client metadata accurately behind Cloud Run.
+app.set("trust proxy", RATE_LIMIT_CONFIG.trustProxyHops);
+
+// Security note: Origin/CORS checks protect browser clients from cross-site abuse,
+// NOT authentication. Never store permanent backend secrets inside the Android APK.
 app.use("/api", (req, res, next) => {
   res.vary("Origin");
   const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
@@ -1749,6 +1762,7 @@ app.use("/api", (req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", CAPACITOR_ANDROID_ORIGIN);
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    res.setHeader("Access-Control-Expose-Headers", "Retry-After");
     if (req.method === "OPTIONS") {
       res.status(204).end();
       return;
@@ -1769,6 +1783,80 @@ app.use("/api", (req, res, next) => {
 
   res.status(403).json({ error: "Origin not allowed." });
 });
+
+// Configurable per-IP rate limiting for all public AI HTTP endpoints (runs before JSON body parsing)
+const chatAiLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.chatMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const heavyAiLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.heavyMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const ttsAiLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.ttsMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const voicesAiLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.voicesMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const wsLiveLimiter = new WebSocketConnectionLimiter({
+  maxConnectsPerWindow: RATE_LIMIT_CONFIG.wsConnectMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxConcurrentPerIp: RATE_LIMIT_CONFIG.wsMaxConcurrentPerIp,
+  maxConcurrentTotal: RATE_LIMIT_CONFIG.wsMaxConcurrentTotal,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+
+const chatRateLimitMiddleware = createHttpRateLimitMiddleware(chatAiLimiter, {
+  scope: "AI",
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+const heavyRateLimitMiddleware = createHttpRateLimitMiddleware(heavyAiLimiter, {
+  scope: "AI media/research",
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+const ttsRateLimitMiddleware = createHttpRateLimitMiddleware(ttsAiLimiter, {
+  scope: "TTS",
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+const voicesRateLimitMiddleware = createHttpRateLimitMiddleware(voicesAiLimiter, {
+  scope: "voice list",
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+
+app.use(
+  [
+    "/api/chat",
+    "/api/flashcards/generate",
+    "/api/timetable/extract",
+    "/api/evolve/reflect",
+    "/api/report/synthesize",
+  ],
+  chatRateLimitMiddleware
+);
+app.use(
+  [
+    "/api/research/deep",
+    "/api/vision/analyze",
+    "/api/document/analyze",
+    "/api/transcribe",
+    "/api/image/generate",
+    "/api/image/enhance",
+  ],
+  heavyRateLimitMiddleware
+);
+app.use("/api/tts", ttsRateLimitMiddleware);
+app.use("/api/voices", voicesRateLimitMiddleware);
 
 app.use(express.json({ limit: "10mb" }));
 
@@ -1827,12 +1915,17 @@ function resolveGeminiClients(): ResolvedGeminiClients | null {
 // Lightweight per-IP sliding-window rate limiter for admin/provider mutations & tests
 const adminRateBuckets = new Map<string, number[]>();
 function checkAdminRateLimit(req: express.Request, res: express.Response, maxPerMin = 30): boolean {
-  const ip = (req.ip || req.socket.remoteAddress || "local").slice(0, 64);
+  const ip = extractClientIp(req, ORIGIN_POLICY_CONFIG, RATE_LIMIT_CONFIG.trustProxyHops);
   const now = Date.now();
   const windowMs = 60_000;
   const recent = (adminRateBuckets.get(ip) || []).filter((t) => now - t < windowMs);
   if (recent.length >= maxPerMin) {
-    res.status(429).json({ error: "Too many provider management requests. Please wait a minute." });
+    const retryAfterSec = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
+    res.setHeader("Retry-After", String(retryAfterSec));
+    res.status(429).json({
+      error: "Too many provider management requests. Please wait a minute.",
+      retryAfterSec,
+    });
     return false;
   }
   recent.push(now);
@@ -4321,20 +4414,40 @@ async function startServer() {
   }
 
   const httpServer = http.createServer(app);
+  const wsReleaseMap = new WeakMap<http.IncomingMessage, () => void>();
   const wss = new WebSocketServer({
     server: httpServer,
     path: "/api/live",
     verifyClient: ({ req }, callback) => {
+      // Note: Origin check protects browser origins; it is NOT authentication.
       const check = isAllowedWebSocketOrigin(req, ORIGIN_POLICY_CONFIG);
-      if (check.allowed) {
-        callback(true);
+      if (!check.allowed) {
+        callback(false, 403, "Origin not allowed");
         return;
       }
-      callback(false, 403, "Origin not allowed");
+      const clientIp = extractClientIp(
+        req,
+        ORIGIN_POLICY_CONFIG,
+        RATE_LIMIT_CONFIG.trustProxyHops
+      );
+      const lease = wsLiveLimiter.tryAcquire(clientIp);
+      if (!lease.allowed) {
+        callback(false, lease.statusCode, lease.reason, {
+          "Retry-After": String(lease.retryAfterSec),
+        });
+        return;
+      }
+      wsReleaseMap.set(req, lease.release);
+      req.socket?.once("close", lease.release);
+      callback(true);
     },
   });
 
-  wss.on("connection", (clientWs) => {
+  wss.on("connection", (clientWs, req) => {
+    const releaseWsSlot = wsReleaseMap.get(req);
+    if (releaseWsSlot) {
+      wsReleaseMap.delete(req);
+    }
     let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
     let isClosing = false;
     let isStarting = false;
@@ -4389,6 +4502,7 @@ async function startServer() {
         // Ignore close errors
       }
       liveSession = null;
+      releaseWsSlot?.();
     };
 
     const buildVoicePrompt = (

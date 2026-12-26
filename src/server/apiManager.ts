@@ -591,10 +591,23 @@ export function redactSecrets(input: string, knownSecrets: string[] = []): strin
     .replace(/sk-ant-[0-9A-Za-z\-_]{16,}/g, "[REDACTED_ANTHROPIC_KEY]")
     .replace(/sk-proj-[0-9A-Za-z\-_]{16,}/g, "[REDACTED_OPENAI_KEY]")
     .replace(/sk-[0-9A-Za-z\-_]{20,}/g, "[REDACTED_KEY]")
-    .replace(/Bearer\s+[0-9A-Za-z\-_\.]{16,}/gi, "Bearer [REDACTED_TOKEN]")
-    .replace(/(api[_-]?key|token|secret|authorization|x-api-key)\s*[:=]\s*["']?[^\s"',;}]+/gi, "$1=[REDACTED]");
+    .replace(/cfut_[0-9A-Za-z\-_]{16,}/g, "[REDACTED_CF_TOKEN]")
+    .replace(/ghp_[0-9A-Za-z]{20,}/g, "[REDACTED_GITHUB_TOKEN]")
+    .replace(/github_pat_[0-9A-Za-z_]{20,}/g, "[REDACTED_GITHUB_TOKEN]")
+    .replace(/rediss?:\/\/[^\s"'<>]+/gi, "redis://[REDACTED_CREDENTIALS]")
+    .replace(/"private_key"\s*:\s*"[^"]+"/gi, '"private_key":"[REDACTED]"')
+    .replace(/Bearer\s+[0-9A-Za-z\-_\.]{12,}/gi, "Bearer [REDACTED_TOKEN]")
+    .replace(/Basic\s+[0-9A-Za-z+/=]{8,}/gi, "Basic [REDACTED_CREDENTIALS]")
+    .replace(
+      /([?&](?:key|api[_-]?key|token|access[_-]?token|passcode|password)=)[^&#\s]+/gi,
+      "$1[REDACTED]"
+    )
+    .replace(
+      /(api[_-]?key|token|secret|passcode|password|authorization|proxy-authorization|x-api-key|x-goog-api-key|cf-auth-key|cookie|set-cookie)\s*[:=]\s*["']?[^\s"',;}]+/gi,
+      "$1=[REDACTED]"
+    );
   for (const s of knownSecrets) {
-    if (s && s.length >= 10 && out.includes(s)) {
+    if (s && s.length >= 6 && out.includes(s)) {
       out = out.split(s).join("[REDACTED_SECRET]");
     }
   }
@@ -1091,9 +1104,9 @@ export class ZeroCostApiManager {
         this.policyUpdatedAt = raw.policy.policyUpdatedAt ?? null;
         this.policyUpdatedReason = raw.policy.policyUpdatedReason ?? null;
       }
-      if (typeof raw.claimedAdminHash === "string" && raw.claimedAdminHash.includes(":")) {
-        this.claimedAdminHash = raw.claimedAdminHash;
-      }
+      // Intentionally ignore any legacy claimedAdminHash from older vault files.
+      // Admin authentication requires ANKITA_ADMIN_PASSCODE in server environment.
+      this.claimedAdminHash = null;
 
       for (const sp of raw.providers || []) {
         const decryptedKeys: ProviderApiKeyRecord[] = [];
@@ -1234,7 +1247,7 @@ export class ZeroCostApiManager {
         version: 1,
         updatedAt: new Date(this.nowImpl()).toISOString(),
         policy: this.getPolicy(),
-        claimedAdminHash: this.claimedAdminHash,
+        claimedAdminHash: null,
         providers,
       };
       const tmp = `${this.vaultFile}.tmp`;
@@ -1254,6 +1267,19 @@ export class ZeroCostApiManager {
       for (const k of rec.keys) {
         if (k.value) out.push(k.value);
       }
+    }
+    const extraEnvKeys = [
+      "ANKITA_ADMIN_PASSCODE",
+      "ANKITA_SESSION_SECRET",
+      "ANKITA_SECRETS_KEY",
+      "ANKITA_GITHUB_TOKEN",
+      "CLOUDFLARE_API_TOKEN",
+      "REDIS_URL",
+      "FIREBASE_SERVICE_ACCOUNT_JSON",
+    ];
+    for (const envName of extraEnvKeys) {
+      const val = this.env[envName]?.trim();
+      if (val) out.push(val);
     }
     return out;
   }
@@ -3223,77 +3249,92 @@ export class ZeroCostApiManager {
   }
 
   // -------------------------------------------------------------------------
-  // Admin Authentication (scrypt hash + env passcode override + Bearer token)
+  // Admin Authentication (fail-closed env passcode + constant-time verify)
   // -------------------------------------------------------------------------
   public getAdminAuthState(): {
-    mode: "env_configured" | "claimed" | "needs_setup";
+    mode: "env_configured" | "setup_disabled";
   } {
     if (this.env.ANKITA_ADMIN_PASSCODE?.trim()) return { mode: "env_configured" };
-    if (this.claimedAdminHash) return { mode: "claimed" };
-    return { mode: "needs_setup" };
-  }
-
-  private hashPasscode(password: string, salt?: string): string {
-    const useSalt = salt || crypto.randomBytes(16).toString("hex");
-    const derived = crypto.scryptSync(password, useSalt, 64).toString("hex");
-    return `${useSalt}:${derived}`;
-  }
-
-  private verifyScrypt(password: string, stored: string): boolean {
-    const [salt, hex] = stored.split(":");
-    if (!salt || !hex) return false;
-    const actual = Buffer.from(this.hashPasscode(password, salt).split(":")[1], "hex");
-    const expected = Buffer.from(hex, "hex");
-    if (actual.length !== expected.length) return false;
-    return crypto.timingSafeEqual(actual, expected);
+    return { mode: "setup_disabled" };
   }
 
   private verifyPasswordOnly(password: string): boolean {
     const clean = (password || "").trim();
+    if (!clean) return false;
     const envPass = this.env.ANKITA_ADMIN_PASSCODE?.trim();
-    if (envPass) {
-      const a = Buffer.from(clean);
-      const b = Buffer.from(envPass);
-      return a.length === b.length && crypto.timingSafeEqual(a, b);
-    }
-    if (!this.claimedAdminHash) return false;
-    return this.verifyScrypt(clean, this.claimedAdminHash);
+    if (!envPass) return false;
+    // Hash both sides to fixed SHA-256 digests so timingSafeEqual never leaks passcode length
+    const a = crypto.createHash("sha256").update(clean, "utf8").digest();
+    const b = crypto.createHash("sha256").update(envPass, "utf8").digest();
+    return crypto.timingSafeEqual(a, b);
   }
 
   private issueToken(): string {
+    const now = this.nowImpl();
+    // Prune expired sessions and cap total concurrent admin tokens
+    for (const [tok, exp] of this.adminSessions.entries()) {
+      if (exp < now) this.adminSessions.delete(tok);
+    }
+    const MAX_ADMIN_SESSIONS = 20;
+    while (this.adminSessions.size >= MAX_ADMIN_SESSIONS) {
+      const oldest = this.adminSessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.adminSessions.delete(oldest);
+    }
     const token = crypto.randomBytes(32).toString("hex");
-    this.adminSessions.set(token, this.nowImpl() + 12 * 60 * 60 * 1000);
+    this.adminSessions.set(token, now + 12 * 60 * 60 * 1000);
     return token;
   }
 
-  public claimAdminPassword(password: string): { ok: boolean; token?: string; error?: string } {
-    if (this.env.ANKITA_ADMIN_PASSCODE?.trim()) {
-      return { ok: false, error: "Admin passcode is already set via environment variable." };
+  /**
+   * Fail-closed admin claim guard:
+   * - Never allows unauthenticated first-caller takeover when ANKITA_ADMIN_PASSCODE is unset.
+   * - Never allows overwriting ANKITA_ADMIN_PASSCODE or an existing claimed hash.
+   */
+  public claimAdminPassword(_password: string): {
+    ok: boolean;
+    statusCode?: number;
+    token?: string;
+    error?: string;
+  } {
+    const envPass = this.env.ANKITA_ADMIN_PASSCODE?.trim();
+    if (!envPass) {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: "Admin setup is disabled. Configure ANKITA_ADMIN_PASSCODE on the server first.",
+      };
     }
-    if (this.claimedAdminHash) {
-      return { ok: false, error: "Admin password is already claimed. Please sign in." };
-    }
-    const clean = (password || "").trim();
-    if (clean.length < 6) {
-      return { ok: false, error: "Choose a password of at least 6 characters." };
-    }
-    this.claimedAdminHash = this.hashPasscode(clean);
-    this.saveVault();
-    return { ok: true, token: this.issueToken() };
+    return {
+      ok: false,
+      statusCode: 403,
+      error: "Admin claim is disabled. Sign in with the configured server admin passcode.",
+    };
   }
 
-  public loginAdmin(password: string): { ok: boolean; token?: string; error?: string } {
-    if (!this.env.ANKITA_ADMIN_PASSCODE?.trim() && !this.claimedAdminHash) {
-      return { ok: false, error: "No admin password set yet. Complete first-run setup." };
+  public loginAdmin(password: string): {
+    ok: boolean;
+    statusCode?: number;
+    token?: string;
+    error?: string;
+  } {
+    if (!this.env.ANKITA_ADMIN_PASSCODE?.trim()) {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: "Admin authentication is disabled until ANKITA_ADMIN_PASSCODE is configured on the server.",
+      };
     }
     return this.verifyPasswordOnly(password)
       ? { ok: true, token: this.issueToken() }
-      : { ok: false, error: "Incorrect password." };
+      : { ok: false, statusCode: 401, error: "Incorrect password." };
   }
 
   public verifyAdminToken(authHeader: string | undefined): boolean {
+    if (!this.env.ANKITA_ADMIN_PASSCODE?.trim()) return false;
     if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
     const token = authHeader.slice(7).trim();
+    if (!/^[0-9a-f]{64}$/i.test(token)) return false;
     const exp = this.adminSessions.get(token);
     if (!exp) return false;
     if (exp < this.nowImpl()) {

@@ -1,3 +1,5 @@
+import { clearClientAuthSession, hasRegisteredIdentityProvider, mergeClientAuthHeaders } from "./authClient";
+
 const ABSOLUTE_HTTP_RE = /^https?:\/\//i;
 const PASSTHROUGH_SCHEME_RE = /^(?:data:|blob:|mailto:|tel:|sms:|intent:|about:)/i;
 
@@ -73,11 +75,28 @@ export function resolveApiUrl(path: string, baseUrl?: string): string {
 
 /**
  * Drop-in wrapper around fetch() that resolves backend-relative paths through
- * resolveApiUrl() while preserving method, headers, body, credentials, signal,
- * response handling, and error behavior unchanged.
+ * resolveApiUrl(), attaches in-memory auth / App Check headers when a client
+ * identity provider is registered (without overriding explicit headers such as
+ * admin Bearer tokens), and clears expired session tokens on HTTP 401.
  */
-export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
-  return fetch(resolveApiUrl(path), init);
+export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  const resolved = resolveApiUrl(path);
+  const isBackendPath = !ABSOLUTE_HTTP_RE.test(path) && !PASSTHROUGH_SCHEME_RE.test(path);
+  const isSessionPath = path === "/api/auth/session" || path.startsWith("/api/auth/session?");
+
+  if (!isBackendPath || isSessionPath || !hasRegisteredIdentityProvider()) {
+    return fetch(resolved, init);
+  }
+
+  const headers = await mergeClientAuthHeaders(
+    init?.headers,
+    resolveApiUrl("/api/auth/session")
+  );
+  const res = await fetch(resolved, { ...init, headers });
+  if (res.status === 401 && !new Headers(init?.headers).has("Authorization")) {
+    clearClientAuthSession();
+  }
+  return res;
 }
 
 /**

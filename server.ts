@@ -1,4 +1,5 @@
 import "dotenv/config";
+import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import http from "http";
@@ -56,6 +57,39 @@ import {
   extractClientIp,
   resolveAiRateLimitConfig,
 } from "./src/server/rateLimit.ts";
+import {
+  WS_AUTH_PROTOCOL_PREFIX,
+  createAppAuthMiddleware,
+  extractWebSocketSessionToken,
+  issueAppSessionToken,
+  resolveAppAuthConfig,
+  verifyAppSessionToken,
+} from "./src/server/appAuth.ts";
+import {
+  attachWsHeartbeat,
+  parseSafeWsJsonMessage,
+  resolveWsSecurityConfig,
+  safeSendWsJson,
+} from "./src/server/wsSecurity.ts";
+import {
+  BridgeChannelStore,
+  resolveBridgeStoreConfig,
+  type BridgeCommand,
+} from "./src/server/bridgeStore.ts";
+import {
+  createFirebaseAdminVerifier,
+  createFirebaseAuthMiddleware,
+  extractAppCheckHeader,
+  getAuthenticatedUser,
+  isJwtFormat,
+  resolveFirebaseSecurityConfig,
+} from "./src/server/firebaseAuth.ts";
+import {
+  SharedRateLimitClientManager,
+  createHybridHttpRateLimitMiddleware,
+  resolveSharedRateLimitConfig,
+} from "./src/server/sharedRateLimit.ts";
+import { evaluateProductionConfig } from "./src/server/productionConfig.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1761,7 +1795,7 @@ app.use("/api", (req, res, next) => {
   if (evaluation.isCrossOriginAllowlisted) {
     res.setHeader("Access-Control-Allow-Origin", CAPACITOR_ANDROID_ORIGIN);
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Firebase-AppCheck");
     res.setHeader("Access-Control-Expose-Headers", "Retry-After");
     if (req.method === "OPTIONS") {
       res.status(204).end();
@@ -1813,25 +1847,192 @@ const wsLiveLimiter = new WebSocketConnectionLimiter({
   maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
 });
 
-const chatRateLimitMiddleware = createHttpRateLimitMiddleware(chatAiLimiter, {
+const SHARED_RATE_LIMIT_CONFIG = resolveSharedRateLimitConfig(process.env);
+const sharedRateLimitClient = new SharedRateLimitClientManager(SHARED_RATE_LIMIT_CONFIG);
+
+const chatRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
   scope: "AI",
+  maxRequests: RATE_LIMIT_CONFIG.chatMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: chatAiLimiter,
+  sharedClient: sharedRateLimitClient,
   originPolicy: ORIGIN_POLICY_CONFIG,
   trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
 });
-const heavyRateLimitMiddleware = createHttpRateLimitMiddleware(heavyAiLimiter, {
+const heavyRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
   scope: "AI media/research",
+  maxRequests: RATE_LIMIT_CONFIG.heavyMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: heavyAiLimiter,
+  sharedClient: sharedRateLimitClient,
   originPolicy: ORIGIN_POLICY_CONFIG,
   trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
 });
-const ttsRateLimitMiddleware = createHttpRateLimitMiddleware(ttsAiLimiter, {
+const ttsRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
   scope: "TTS",
+  maxRequests: RATE_LIMIT_CONFIG.ttsMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: ttsAiLimiter,
+  sharedClient: sharedRateLimitClient,
   originPolicy: ORIGIN_POLICY_CONFIG,
   trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
 });
-const voicesRateLimitMiddleware = createHttpRateLimitMiddleware(voicesAiLimiter, {
+const voicesRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
   scope: "voice list",
+  maxRequests: RATE_LIMIT_CONFIG.voicesMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: voicesAiLimiter,
+  sharedClient: sharedRateLimitClient,
   originPolicy: ORIGIN_POLICY_CONFIG,
   trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+
+const APP_AUTH_CONFIG = resolveAppAuthConfig();
+const FIREBASE_SECURITY_CONFIG = resolveFirebaseSecurityConfig();
+const firebaseAdminVerifier = createFirebaseAdminVerifier(FIREBASE_SECURITY_CONFIG);
+const WS_SECURITY_CONFIG = resolveWsSecurityConfig();
+const bridgeReadLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.bridgeReadMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const bridgeWriteLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.bridgeWriteMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const freeLookupLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.freeLookupMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const authSessionLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.authSessionMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const adminRateLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.adminMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const adminStrictRateLimiter = new SlidingWindowRateLimiter({
+  maxRequests: Math.min(10, RATE_LIMIT_CONFIG.adminMax),
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const adminLoginRateLimiter = new SlidingWindowRateLimiter({
+  maxRequests: Math.min(12, RATE_LIMIT_CONFIG.adminMax),
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const adminPolicyRateLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.adminPolicyMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const providerStatusRateLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.providerStatusMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const adminStateRateLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.adminStateMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+const adminLogoutRateLimiter = new SlidingWindowRateLimiter({
+  maxRequests: RATE_LIMIT_CONFIG.adminLogoutMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  maxBuckets: RATE_LIMIT_CONFIG.maxBuckets,
+});
+
+const bridgeReadRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
+  scope: "bridge read",
+  maxRequests: RATE_LIMIT_CONFIG.bridgeReadMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: bridgeReadLimiter,
+  sharedClient: sharedRateLimitClient,
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+const bridgeWriteRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
+  scope: "bridge action",
+  maxRequests: RATE_LIMIT_CONFIG.bridgeWriteMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: bridgeWriteLimiter,
+  sharedClient: sharedRateLimitClient,
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+const freeLookupRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
+  scope: "free lookup",
+  maxRequests: RATE_LIMIT_CONFIG.freeLookupMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: freeLookupLimiter,
+  sharedClient: sharedRateLimitClient,
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+const authSessionRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
+  scope: "auth session",
+  maxRequests: RATE_LIMIT_CONFIG.authSessionMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: authSessionLimiter,
+  sharedClient: sharedRateLimitClient,
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+const providerStatusRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
+  scope: "provider status",
+  maxRequests: RATE_LIMIT_CONFIG.providerStatusMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: providerStatusRateLimiter,
+  sharedClient: sharedRateLimitClient,
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+const adminStateRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
+  scope: "admin state",
+  maxRequests: RATE_LIMIT_CONFIG.adminStateMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: adminStateRateLimiter,
+  sharedClient: sharedRateLimitClient,
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+const adminLogoutRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
+  scope: "admin logout",
+  maxRequests: RATE_LIMIT_CONFIG.adminLogoutMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: adminLogoutRateLimiter,
+  sharedClient: sharedRateLimitClient,
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+const adminPolicyRateLimitMiddleware = createHybridHttpRateLimitMiddleware({
+  scope: "admin policy",
+  maxRequests: RATE_LIMIT_CONFIG.adminPolicyMax,
+  windowMs: RATE_LIMIT_CONFIG.windowMs,
+  localLimiter: adminPolicyRateLimiter,
+  sharedClient: sharedRateLimitClient,
+  originPolicy: ORIGIN_POLICY_CONFIG,
+  trustProxyHops: RATE_LIMIT_CONFIG.trustProxyHops,
+});
+
+const firebaseAuthMiddleware = createFirebaseAuthMiddleware({
+  config: FIREBASE_SECURITY_CONFIG,
+  verifier: firebaseAdminVerifier,
+  allowAppSessionToken: true,
+});
+const firebaseSessionAuthMiddleware = createFirebaseAuthMiddleware({
+  config: FIREBASE_SECURITY_CONFIG,
+  verifier: firebaseAdminVerifier,
+  requireAuth: FIREBASE_SECURITY_CONFIG.authRequired || APP_AUTH_CONFIG.mode === "required",
+  allowAppSessionToken: false,
+});
+const appAuthMiddleware = createAppAuthMiddleware(APP_AUTH_CONFIG, {
+  isAlreadyAuthenticated: (req) => getAuthenticatedUser(req) !== null,
 });
 
 app.use(
@@ -1842,7 +2043,9 @@ app.use(
     "/api/evolve/reflect",
     "/api/report/synthesize",
   ],
-  chatRateLimitMiddleware
+  chatRateLimitMiddleware,
+  firebaseAuthMiddleware,
+  appAuthMiddleware
 );
 app.use(
   [
@@ -1853,10 +2056,16 @@ app.use(
     "/api/image/generate",
     "/api/image/enhance",
   ],
-  heavyRateLimitMiddleware
+  heavyRateLimitMiddleware,
+  firebaseAuthMiddleware,
+  appAuthMiddleware
 );
-app.use("/api/tts", ttsRateLimitMiddleware);
-app.use("/api/voices", voicesRateLimitMiddleware);
+app.use("/api/tts", ttsRateLimitMiddleware, firebaseAuthMiddleware, appAuthMiddleware);
+app.use("/api/voices", voicesRateLimitMiddleware, firebaseAuthMiddleware, appAuthMiddleware);
+app.use(["/api/bridge/poll", "/api/bridge/status"], bridgeReadRateLimitMiddleware, firebaseAuthMiddleware, appAuthMiddleware);
+app.use(["/api/bridge/enqueue", "/api/bridge/ack"], bridgeWriteRateLimitMiddleware, firebaseAuthMiddleware, appAuthMiddleware);
+app.use("/api/free", freeLookupRateLimitMiddleware);
+app.use("/api/auth/session", authSessionRateLimitMiddleware);
 
 app.use(express.json({ limit: "10mb" }));
 
@@ -1912,25 +2121,62 @@ function resolveGeminiClients(): ResolvedGeminiClients | null {
   };
 }
 
-// Lightweight per-IP sliding-window rate limiter for admin/provider mutations & tests
-const adminRateBuckets = new Map<string, number[]>();
+// Bounded per-IP sliding-window rate limiter for admin/provider mutations & tests
 function checkAdminRateLimit(req: express.Request, res: express.Response, maxPerMin = 30): boolean {
   const ip = extractClientIp(req, ORIGIN_POLICY_CONFIG, RATE_LIMIT_CONFIG.trustProxyHops);
-  const now = Date.now();
-  const windowMs = 60_000;
-  const recent = (adminRateBuckets.get(ip) || []).filter((t) => now - t < windowMs);
-  if (recent.length >= maxPerMin) {
-    const retryAfterSec = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
-    res.setHeader("Retry-After", String(retryAfterSec));
+  const limiter =
+    maxPerMin <= 10
+      ? adminStrictRateLimiter
+      : maxPerMin <= 12
+      ? adminLoginRateLimiter
+      : adminRateLimiter;
+  const result = limiter.check(ip);
+  res.setHeader("X-RateLimit-Limit", String(result.limit));
+  res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+  res.setHeader("X-RateLimit-Reset", String(Math.ceil(result.resetAtMs / 1000)));
+  if (!result.allowed) {
+    res.setHeader("Retry-After", String(result.retryAfterSec));
     res.status(429).json({
       error: "Too many provider management requests. Please wait a minute.",
-      retryAfterSec,
+      retryAfterSec: result.retryAfterSec,
     });
     return false;
   }
-  recent.push(now);
-  adminRateBuckets.set(ip, recent);
   return true;
+}
+
+// Short-lived app session endpoint: requires verified Firebase ID token when enforcement is active
+app.post("/api/auth/session", firebaseSessionAuthMiddleware, (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const verifiedUser = getAuthenticatedUser(req);
+  const body = (req.body ?? {}) as { client?: unknown };
+  const clientHint = verifiedUser
+    ? `fb_${crypto.createHash("sha256").update(verifiedUser.uid).digest("hex").slice(0, 8)}`
+    : typeof body.client === "string"
+    ? body.client
+    : "app";
+  const issued = issueAppSessionToken(APP_AUTH_CONFIG, Date.now(), clientHint);
+  res.json({
+    ok: true,
+    token: issued.token,
+    sessionId: issued.sessionId,
+    expiresAt: issued.expiresAt,
+    expiresInSec: issued.expiresInSec,
+    authMode: APP_AUTH_CONFIG.mode,
+    identityVerified: Boolean(verifiedUser),
+  });
+});
+
+function requireProviderAdminAuthOnly(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  if (!apiManager.verifyAdminToken(req.headers.authorization)) {
+    res.status(401).json({ error: "Admin unlock required to modify or test providers." });
+    return;
+  }
+  next();
 }
 
 function requireProviderAdmin(
@@ -1939,11 +2185,7 @@ function requireProviderAdmin(
   next: express.NextFunction
 ): void {
   if (!checkAdminRateLimit(req, res, 30)) return;
-  if (!apiManager.verifyAdminToken(req.headers.authorization)) {
-    res.status(401).json({ error: "Admin unlock required to modify or test providers." });
-    return;
-  }
-  next();
+  requireProviderAdminAuthOnly(req, res, next);
 }
 
 app.post("/api/chat", async (req, res) => {
@@ -2420,7 +2662,7 @@ app.post("/api/chat", async (req, res) => {
       res.end();
     }
   } catch (err) {
-    console.error("Chat API error:", err instanceof Error ? err.message : "Unknown error");
+    console.error("Chat API error:", apiManager.redactErrorText(err));
     const formatted = formatApiError(err);
     if (!res.headersSent) {
       res.status(formatted.status).json({ error: formatted.message });
@@ -3105,7 +3347,7 @@ app.post("/api/image/enhance", async (req, res) => {
 
     res.json({ enhancedPrompt: enhanced.slice(0, 700) });
   } catch (err) {
-    console.error("/api/image/enhance error:", err);
+    console.error("/api/image/enhance error:", apiManager.redactErrorText(err));
     res.status(500).json({ error: "Failed to enhance prompt right now. Try again shortly." });
   }
 });
@@ -3464,7 +3706,7 @@ app.post("/api/transcribe", async (req, res) => {
       text: interaction.output_text?.trim() || "",
     });
   } catch (err) {
-    console.error("Transcribe API error:", err instanceof Error ? err.message : "Unknown error");
+    console.error("Transcribe API error:", apiManager.redactErrorText(err));
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });
   }
@@ -3885,7 +4127,7 @@ app.post("/api/research/deep", async (req, res) => {
       model: researchResult.model,
     });
   } catch (err) {
-    console.error("Deep research error:", err instanceof Error ? err.message : "Unknown error");
+    console.error("Deep research error:", apiManager.redactErrorText(err));
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });
   }
@@ -3989,51 +4231,14 @@ app.post("/api/report/synthesize", async (req, res) => {
   }
 });
 
-// --- Real-Time Android Companion Bridge (paired in-memory action queue) ---
-interface BridgeCommand {
-  id: string;
-  action: string;
-  x?: number;
-  y?: number;
-  endX?: number;
-  endY?: number;
-  text?: string;
-  durationMs?: number;
-  reason?: string;
-  createdAt: number;
-}
-
-interface BridgeChannel {
-  queue: BridgeCommand[];
-  lastSeenAt: number;
-  lastAck?: {
-    id: string;
-    status: string;
-    errorCode?: string;
-    message: string;
-    at: number;
-  };
-}
-
-const bridgeChannels = new Map<string, BridgeChannel>();
-const BRIDGE_COMMAND_TTL_MS = 30_000;
-const BRIDGE_ONLINE_WINDOW_MS = 6_000;
+// --- Real-Time Android Companion Bridge (bounded, TTL-expiring in-memory queue) ---
+const bridgeStore = new BridgeChannelStore(resolveBridgeStoreConfig(process.env));
+bridgeStore.startPeriodicCleanup();
 const PAIR_CODE_RE = /^[A-Z0-9]{4,12}$/;
 
 function normalizePairCode(raw: unknown): string | null {
   const clean = String(raw ?? "").trim().toUpperCase();
   return PAIR_CODE_RE.test(clean) ? clean : null;
-}
-
-function getOrCreateBridgeChannel(code: string): BridgeChannel {
-  let ch = bridgeChannels.get(code);
-  if (!ch) {
-    ch = { queue: [], lastSeenAt: 0 };
-    bridgeChannels.set(code, ch);
-  }
-  const now = Date.now();
-  ch.queue = ch.queue.filter((cmd) => now - cmd.createdAt < BRIDGE_COMMAND_TTL_MS);
-  return ch;
 }
 
 app.post("/api/bridge/enqueue", (req, res) => {
@@ -4083,17 +4288,10 @@ app.post("/api/bridge/enqueue", (req, res) => {
     res.status(400).json({ error: "Unsupported screen action." });
     return;
   }
-  const ch = getOrCreateBridgeChannel(code);
   const requestedId =
     typeof body.id === "string" && /^[a-zA-Z0-9_-]{4,64}$/.test(body.id.trim())
       ? body.id.trim()
       : `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const duplicate = ch.queue.some((item) => item.id === requestedId);
-  if (duplicate) {
-    const online = Date.now() - ch.lastSeenAt < BRIDGE_ONLINE_WINDOW_MS;
-    res.json({ ok: true, id: requestedId, duplicate: true, online, queued: ch.queue.length });
-    return;
-  }
   const cmd: BridgeCommand = {
     id: requestedId,
     action,
@@ -4109,10 +4307,12 @@ app.post("/api/bridge/enqueue", (req, res) => {
     reason: typeof body.reason === "string" ? body.reason.slice(0, 200) : undefined,
     createdAt: Date.now(),
   };
-  ch.queue.push(cmd);
-  if (ch.queue.length > 20) ch.queue.shift();
-  const online = Date.now() - ch.lastSeenAt < BRIDGE_ONLINE_WINDOW_MS;
-  res.json({ ok: true, id: cmd.id, online, queued: ch.queue.length });
+  const enqueued = bridgeStore.enqueue(code, cmd);
+  if (enqueued.duplicate) {
+    res.json({ ok: true, id: requestedId, duplicate: true, online: enqueued.online, queued: enqueued.queued });
+    return;
+  }
+  res.json({ ok: true, id: cmd.id, online: enqueued.online, queued: enqueued.queued });
 });
 
 app.get("/api/bridge/poll", (req, res) => {
@@ -4121,9 +4321,7 @@ app.get("/api/bridge/poll", (req, res) => {
     res.status(400).json({ error: "Invalid pairCode." });
     return;
   }
-  const ch = getOrCreateBridgeChannel(code);
-  ch.lastSeenAt = Date.now();
-  const next = ch.queue.shift() ?? null;
+  const next = bridgeStore.poll(code);
   res.json({ ok: true, command: next });
 });
 
@@ -4140,15 +4338,13 @@ app.post("/api/bridge/ack", (req, res) => {
     res.status(400).json({ error: "Invalid pairCode." });
     return;
   }
-  const ch = getOrCreateBridgeChannel(code);
-  ch.lastSeenAt = Date.now();
-  ch.lastAck = {
+  bridgeStore.ack(code, {
     id: String(body.id || ""),
     status: String(body.status || "ok").slice(0, 32),
     errorCode: typeof body.errorCode === "string" ? body.errorCode.slice(0, 40) : undefined,
     message: String(body.message || "").slice(0, 220),
     at: Date.now(),
-  };
+  });
   res.json({ ok: true });
 });
 
@@ -4158,64 +4354,64 @@ app.get("/api/bridge/status", (req, res) => {
     res.status(400).json({ error: "Invalid pairCode." });
     return;
   }
-  const ch = bridgeChannels.get(code);
-  const lastSeenAt = ch?.lastSeenAt ?? 0;
-  const online = lastSeenAt > 0 && Date.now() - lastSeenAt < BRIDGE_ONLINE_WINDOW_MS;
+  const status = bridgeStore.getStatus(code);
   res.json({
     ok: true,
-    online,
-    lastSeenAt,
-    pending: ch ? ch.queue.length : 0,
-    lastAck: ch?.lastAck ?? null,
+    online: status.online,
+    lastSeenAt: status.lastSeenAt,
+    pending: status.pending,
+    lastAck: status.lastAck,
   });
 });
 
 // ---------------------------------------------------------------------------
 // Zero-Cost Multi-API Manager Endpoints (masked read-only + admin-protected)
 // ---------------------------------------------------------------------------
-app.get("/api/providers/status", (_req, res) => {
+app.get("/api/providers/status", providerStatusRateLimitMiddleware, (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.json(apiManager.getStatusSnapshot());
 });
 
-app.get("/api/providers/admin/state", (_req, res) => {
+app.get("/api/providers/admin/state", adminStateRateLimitMiddleware, (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.json(apiManager.getAdminAuthState());
 });
 
 app.post("/api/providers/admin/claim", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   if (!checkAdminRateLimit(req, res, 10)) return;
   const password = typeof (req.body as { password?: string })?.password === "string"
     ? (req.body as { password: string }).password
     : "";
   const result = apiManager.claimAdminPassword(password);
   if (!result.ok) {
-    res.status(400).json({ error: result.error });
+    res.status(result.statusCode || 403).json({ error: result.error });
     return;
   }
   res.json({ ok: true, token: result.token });
 });
 
 app.post("/api/providers/admin/login", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   if (!checkAdminRateLimit(req, res, 12)) return;
   const password = typeof (req.body as { password?: string })?.password === "string"
     ? (req.body as { password: string }).password
     : "";
   const result = apiManager.loginAdmin(password);
   if (!result.ok) {
-    res.status(401).json({ error: result.error });
+    res.status(result.statusCode || 401).json({ error: result.error });
     return;
   }
   res.json({ ok: true, token: result.token });
 });
 
-app.post("/api/providers/admin/logout", (req, res) => {
+app.post("/api/providers/admin/logout", adminLogoutRateLimitMiddleware, (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   apiManager.revokeAdminToken(req.headers.authorization);
   res.json({ ok: true });
 });
 
-app.post("/api/providers/policy", requireProviderAdmin, (req, res) => {
-  if (!checkAdminRateLimit(req, res, 10)) return;
+app.post("/api/providers/policy", adminPolicyRateLimitMiddleware, requireProviderAdminAuthOnly, (req, res) => {
   const body = (req.body ?? {}) as {
     freeOnly?: boolean;
     password?: string;
@@ -4415,32 +4611,105 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
   const wsReleaseMap = new WeakMap<http.IncomingMessage, () => void>();
+  const wsCleanupMap = new WeakMap<object, () => void>();
   const wss = new WebSocketServer({
     server: httpServer,
     path: "/api/live",
-    verifyClient: ({ req }, callback) => {
-      // Note: Origin check protects browser origins; it is NOT authentication.
-      const check = isAllowedWebSocketOrigin(req, ORIGIN_POLICY_CONFIG);
-      if (!check.allowed) {
-        callback(false, 403, "Origin not allowed");
-        return;
+    maxPayload: WS_SECURITY_CONFIG.maxPayloadBytes,
+    handleProtocols: (protocols) => {
+      for (const proto of protocols) {
+        if (proto.startsWith(WS_AUTH_PROTOCOL_PREFIX)) return proto;
       }
-      const clientIp = extractClientIp(
-        req,
-        ORIGIN_POLICY_CONFIG,
-        RATE_LIMIT_CONFIG.trustProxyHops
-      );
-      const lease = wsLiveLimiter.tryAcquire(clientIp);
-      if (!lease.allowed) {
-        callback(false, lease.statusCode, lease.reason, {
-          "Retry-After": String(lease.retryAfterSec),
-        });
-        return;
-      }
-      wsReleaseMap.set(req, lease.release);
-      req.socket?.once("close", lease.release);
-      callback(true);
+      return false;
     },
+    verifyClient: ({ req }, callback) => {
+      void (async () => {
+        // Note: Origin check protects browser origins; it is NOT authentication.
+        const check = isAllowedWebSocketOrigin(req, ORIGIN_POLICY_CONFIG);
+        if (!check.allowed) {
+          callback(false, 403, "Origin not allowed");
+          return;
+        }
+
+        // Enforce or verify Firebase App Check header when present/required
+        const appCheckToken = extractAppCheckHeader(req.headers);
+        if (appCheckToken) {
+          if (firebaseAdminVerifier.configured) {
+            const acRes = await firebaseAdminVerifier.verifyAppCheckToken(appCheckToken);
+            if (!acRes.valid) {
+              callback(false, 401, "Invalid App Check token");
+              return;
+            }
+          } else if (FIREBASE_SECURITY_CONFIG.appCheckEnforce) {
+            callback(false, 503, "App Check verification unavailable");
+            return;
+          }
+        } else if (FIREBASE_SECURITY_CONFIG.appCheckEnforce) {
+          callback(
+            false,
+            firebaseAdminVerifier.configured ? 401 : 503,
+            firebaseAdminVerifier.configured
+              ? "App Check token required"
+              : "App Check verification unavailable"
+          );
+          return;
+        }
+
+        const wsToken = extractWebSocketSessionToken(req);
+        if (wsToken) {
+          if (isJwtFormat(wsToken)) {
+            if (!firebaseAdminVerifier.configured) {
+              if (FIREBASE_SECURITY_CONFIG.authRequired || APP_AUTH_CONFIG.mode === "required") {
+                callback(false, 503, "Firebase verification unavailable");
+                return;
+              }
+            } else {
+              const fbRes = await firebaseAdminVerifier.verifyIdToken(wsToken);
+              if (!fbRes.valid) {
+                callback(
+                  false,
+                  fbRes.reason === "wrong_project" ? 403 : 401,
+                  fbRes.reason === "expired" ? "Session expired" : "Invalid authentication token"
+                );
+                return;
+              }
+            }
+          } else {
+            const verification = verifyAppSessionToken(wsToken, APP_AUTH_CONFIG);
+            if (!verification.valid) {
+              callback(false, 401, verification.reason === "expired" ? "Session expired" : "Invalid session token");
+              return;
+            }
+          }
+        } else if (APP_AUTH_CONFIG.mode === "required" || FIREBASE_SECURITY_CONFIG.authRequired) {
+          callback(false, 401, "Authentication required");
+          return;
+        }
+
+        const clientIp = extractClientIp(
+          req,
+          ORIGIN_POLICY_CONFIG,
+          RATE_LIMIT_CONFIG.trustProxyHops
+        );
+        const lease = wsLiveLimiter.tryAcquire(clientIp);
+        if (!lease.allowed) {
+          callback(false, lease.statusCode, lease.reason, {
+            "Retry-After": String(lease.retryAfterSec),
+          });
+          return;
+        }
+        wsReleaseMap.set(req, lease.release);
+        req.socket?.once("close", lease.release);
+        callback(true);
+      })().catch(() => {
+        callback(false, 500, "WebSocket handshake error");
+      });
+    },
+  });
+
+  attachWsHeartbeat(wss, WS_SECURITY_CONFIG.heartbeatIntervalMs, (staleWs) => {
+    const cleanup = wsCleanupMap.get(staleWs);
+    cleanup?.();
   });
 
   wss.on("connection", (clientWs, req) => {
@@ -4487,9 +4756,7 @@ async function startServer() {
     } = {};
 
     const sendSafe = (payload: Record<string, unknown>) => {
-      if (clientWs.readyState === clientWs.OPEN) {
-        clientWs.send(JSON.stringify(payload));
-      }
+      safeSendWsJson(clientWs, payload, closeAll);
     };
 
     const closeAll = () => {
@@ -4504,6 +4771,7 @@ async function startServer() {
       liveSession = null;
       releaseWsSlot?.();
     };
+    wsCleanupMap.set(clientWs, closeAll);
 
     const buildVoicePrompt = (
       liveAgentId: string,
@@ -4569,11 +4837,11 @@ async function startServer() {
         }>;
       };
 
-      try {
-        msg = JSON.parse(rawData.toString());
-      } catch {
+      const parsedMsg = parseSafeWsJsonMessage(rawData, WS_SECURITY_CONFIG.maxPayloadBytes);
+      if (!parsedMsg) {
         return;
       }
+      msg = parsedMsg as typeof msg;
 
       if (msg.type === "init" && !liveSession && !isStarting) {
         const gem = resolveGeminiClients();
@@ -4646,7 +4914,7 @@ async function startServer() {
                   }
                 },
                 onerror: (err) => {
-                  console.error("Live transcribe error:", err);
+                  console.error("Live transcribe error:", apiManager.redactErrorText(err));
                   sendSafe({
                     type: "error",
                     error: "Live transcription connection interrupted.",
@@ -4727,7 +4995,7 @@ async function startServer() {
                   }
                 },
                 onerror: (err) => {
-                  console.error("Live translate error:", err);
+                  console.error("Live translate error:", apiManager.redactErrorText(err));
                   sendSafe({
                     type: "error",
                     error: "Live translator had a connection issue. Please reconnect.",
@@ -4901,7 +5169,7 @@ async function startServer() {
                             ],
                           });
                         } catch (err) {
-                          console.error("Live web search tool error:", err);
+                          console.error("Live web search tool error:", apiManager.redactErrorText(err));
                           liveSession?.sendToolResponse({
                             functionResponses: [
                               {
@@ -4920,7 +5188,7 @@ async function startServer() {
                   }
                 },
                 onerror: (err) => {
-                  console.error("Live API session error:", err);
+                  console.error("Live API session error:", apiManager.redactErrorText(err));
                   sendSafe({
                     type: "error",
                     error: "Voice session had a connection issue. Please try reconnecting.",
@@ -4934,7 +5202,7 @@ async function startServer() {
             });
           }
         } catch (err) {
-          console.error("Failed to connect Gemini Live:", err);
+          console.error("Failed to connect Gemini Live:", apiManager.redactErrorText(err));
           const formatted = formatApiError(err);
           sendSafe({ type: "error", error: formatted.message });
         } finally {
@@ -4949,7 +5217,7 @@ async function startServer() {
             audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" },
           });
         } catch (err) {
-          console.error("Live audio send error:", err);
+          console.error("Live audio send error:", apiManager.redactErrorText(err));
         }
         return;
       }
@@ -4960,7 +5228,7 @@ async function startServer() {
             video: { data: msg.video, mimeType: "image/jpeg" },
           });
         } catch (err) {
-          console.error("Live video send error:", err);
+          console.error("Live video send error:", apiManager.redactErrorText(err));
         }
         return;
       }
@@ -4973,7 +5241,7 @@ async function startServer() {
           try {
             liveSession.sendClientContent({ turnComplete: true });
           } catch (err) {
-            console.error("Live upstream interrupt signal error:", err);
+            console.error("Live upstream interrupt signal error:", apiManager.redactErrorText(err));
           }
         }
         sendSafe({ type: "interrupted" });
@@ -4985,7 +5253,7 @@ async function startServer() {
           clearDropOldTurn();
           liveSession.sendRealtimeInput({ text: msg.text });
         } catch (err) {
-          console.error("Live text send error:", err);
+          console.error("Live text send error:", apiManager.redactErrorText(err));
         }
         return;
       }
@@ -5002,7 +5270,7 @@ async function startServer() {
           liveSession.sendContextUpdate({ systemInstruction: updatedPrompt });
           sendSafe({ type: "context_updated", agentId: nextAgentId });
         } catch (err) {
-          console.error("Live context update error:", err);
+          console.error("Live context update error:", apiManager.redactErrorText(err));
         }
         return;
       }
@@ -5017,7 +5285,7 @@ async function startServer() {
             })),
           });
         } catch (err) {
-          console.error("Live tool response error:", err);
+          console.error("Live tool response error:", apiManager.redactErrorText(err));
         }
         return;
       }
@@ -5037,11 +5305,23 @@ async function startServer() {
   });
 
   httpServer.listen(PORT, "0.0.0.0", () => {
+    const configReport = evaluateProductionConfig({
+      env: process.env,
+      appAuth: APP_AUTH_CONFIG,
+      firebase: FIREBASE_SECURITY_CONFIG,
+      sharedRateLimit: SHARED_RATE_LIMIT_CONFIG,
+    });
     console.log(`Ankita server running on http://localhost:${PORT}`);
+    console.info(
+      `Security status: authMode=${configReport.summary.authMode}, firebase=${configReport.summary.firebaseConfigured ? "configured" : "unconfigured"}, appCheckEnforce=${configReport.summary.firebaseAppCheckEnforce}, rateLimitStore=${sharedRateLimitClient.getEffectiveBackend()}`
+    );
+    for (const warning of configReport.warnings) {
+      console.warn(`[config] ${warning}`);
+    }
   });
 }
 
 startServer().catch((err) => {
-  console.error("Failed to start server:", err);
+  console.error("Failed to start server:", apiManager.redactErrorText(err));
   process.exit(1);
 });

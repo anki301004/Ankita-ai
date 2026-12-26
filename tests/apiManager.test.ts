@@ -502,20 +502,27 @@ test("16. Multiple API keys rotate safely with per-key tracking, toggle, replace
 test("17. Encrypted AES-256-GCM vault persists secrets without plaintext on disk", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ankita-vault-test-"));
   const secretKey = "gsk_superSecretVaultKey9876543210";
+  const adminPass = "StrongPass123";
   try {
-    const m1 = new ZeroCostApiManager({ env: {}, vaultDir: tmpDir });
-    assert.equal(m1.claimAdminPassword("StrongPass123").ok, true);
+    const mUnset = new ZeroCostApiManager({ env: {}, vaultDir: tmpDir });
+    const blockedClaim = mUnset.claimAdminPassword(adminPass);
+    assert.equal(blockedClaim.ok, false);
+    assert.equal(blockedClaim.statusCode, 503);
+
+    const m1 = new ZeroCostApiManager({ env: { ANKITA_ADMIN_PASSCODE: adminPass }, vaultDir: tmpDir });
+    assert.equal(m1.claimAdminPassword("TakeoverAttempt").ok, false);
+    assert.equal(m1.loginAdmin(adminPass).ok, true);
     m1.addProviderKey("groq", { label: "Vault Key", apiKey: secretKey });
 
     const vaultRaw = fs.readFileSync(path.join(tmpDir, "vault.json"), "utf8");
     assert.ok(!vaultRaw.includes(secretKey), "Vault must never persist plaintext API keys!");
-    assert.ok(!vaultRaw.includes("StrongPass123"), "Vault must never persist plaintext admin password!");
+    assert.ok(!vaultRaw.includes(adminPass), "Vault must never persist plaintext admin password!");
 
-    const m2 = new ZeroCostApiManager({ env: {}, vaultDir: tmpDir });
+    const m2 = new ZeroCostApiManager({ env: { ANKITA_ADMIN_PASSCODE: adminPass }, vaultDir: tmpDir });
     const groq = m2.getStatusSnapshot().providers.find((p) => p.id === "groq")!;
     assert.equal(groq.configured, true);
     assert.equal(groq.maskedKey, maskSecret(secretKey));
-    assert.equal(m2.loginAdmin("StrongPass123").ok, true);
+    assert.equal(m2.loginAdmin(adminPass).ok, true);
     assert.equal(m2.loginAdmin("WrongPass").ok, false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -523,8 +530,8 @@ test("17. Encrypted AES-256-GCM vault persists secrets without plaintext on disk
 });
 
 test("18. Paid providers (OpenAI, Anthropic, Mistral) blocked under FREE_ONLY until admin authorizes", () => {
-  const mgr = new ZeroCostApiManager({ env: {} });
-  assert.equal(mgr.claimAdminPassword("AdminPass99").ok, true);
+  const mgr = new ZeroCostApiManager({ env: { ANKITA_ADMIN_PASSCODE: "AdminPass99" } });
+  assert.equal(mgr.loginAdmin("AdminPass99").ok, true);
 
   assert.equal(
     mgr.addProvider({

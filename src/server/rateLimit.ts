@@ -21,6 +21,15 @@ export interface AiRateLimitConfig {
   heavyMax: number;
   ttsMax: number;
   voicesMax: number;
+  bridgeReadMax: number;
+  bridgeWriteMax: number;
+  freeLookupMax: number;
+  authSessionMax: number;
+  adminMax: number;
+  adminPolicyMax: number;
+  providerStatusMax: number;
+  adminStateMax: number;
+  adminLogoutMax: number;
   wsConnectMax: number;
   wsMaxConcurrentPerIp: number;
   wsMaxConcurrentTotal: number;
@@ -49,6 +58,15 @@ export function resolveAiRateLimitConfig(
     heavyMax: parsePositiveInt(env.RATE_LIMIT_HEAVY_PER_MIN, 5, 1, 10_000),
     ttsMax: parsePositiveInt(env.RATE_LIMIT_TTS_PER_MIN, 10, 1, 10_000),
     voicesMax: parsePositiveInt(env.RATE_LIMIT_VOICES_PER_MIN, 30, 1, 10_000),
+    bridgeReadMax: parsePositiveInt(env.RATE_LIMIT_BRIDGE_READ_PER_MIN, 60, 1, 10_000),
+    bridgeWriteMax: parsePositiveInt(env.RATE_LIMIT_BRIDGE_WRITE_PER_MIN, 15, 1, 10_000),
+    freeLookupMax: parsePositiveInt(env.RATE_LIMIT_FREE_PER_MIN, 30, 1, 10_000),
+    authSessionMax: parsePositiveInt(env.RATE_LIMIT_AUTH_SESSION_PER_MIN, 10, 1, 10_000),
+    adminMax: parsePositiveInt(env.RATE_LIMIT_ADMIN_PER_MIN, 30, 1, 10_000),
+    adminPolicyMax: parsePositiveInt(env.RATE_LIMIT_ADMIN_POLICY_PER_MIN, 10, 1, 10_000),
+    providerStatusMax: parsePositiveInt(env.RATE_LIMIT_PROVIDER_STATUS_PER_MIN, 30, 1, 10_000),
+    adminStateMax: parsePositiveInt(env.RATE_LIMIT_ADMIN_STATE_PER_MIN, 30, 1, 10_000),
+    adminLogoutMax: parsePositiveInt(env.RATE_LIMIT_ADMIN_LOGOUT_PER_MIN, 20, 1, 10_000),
     wsConnectMax: parsePositiveInt(env.RATE_LIMIT_WS_CONNECT_PER_MIN, 5, 1, 10_000),
     wsMaxConcurrentPerIp: parsePositiveInt(
       env.RATE_LIMIT_WS_MAX_CONCURRENT_PER_IP,

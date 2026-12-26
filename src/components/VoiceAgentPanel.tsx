@@ -25,7 +25,12 @@ import {
   X,
 } from "lucide-react";
 import { AI_AGENTS } from "../lib/agents";
-import { apiFetch, getApiBaseUrl, resolveWebSocketUrl } from "../lib/api";
+import { apiFetch, getApiBaseUrl, resolveApiUrl, resolveWebSocketUrl } from "../lib/api";
+import {
+  ensureAppSessionToken,
+  getWebSocketAuthProtocols,
+  hasRegisteredIdentityProvider,
+} from "../lib/authClient";
 import {
   computeRmsLevel,
   downsampleFloat32,
@@ -710,7 +715,14 @@ export function VoiceAgentPanel({
       outputAnalyserRef.current = outputAnalyser;
       nextStartTimeRef.current = outputCtx.currentTime;
 
-      const ws = new WebSocket(resolveWebSocketUrl("/api/live"));
+      if (hasRegisteredIdentityProvider()) {
+        await ensureAppSessionToken(resolveApiUrl("/api/auth/session"));
+      }
+      const wsProtocols = getWebSocketAuthProtocols();
+      const ws =
+        wsProtocols.length > 0
+          ? new WebSocket(resolveWebSocketUrl("/api/live"), wsProtocols)
+          : new WebSocket(resolveWebSocketUrl("/api/live"));
       wsRef.current = ws;
 
       ws.onopen = () => {

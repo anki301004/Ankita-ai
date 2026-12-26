@@ -81,3 +81,22 @@ Output debug APK:
 7. Uploads `ankita-student-ai-debug-apk` and `ankita-student-ai-debug-apk-sha256` artifacts.
 
 This wrapper never modifies `android/`, `android-companion/`, `.github/workflows/build-apk.yml`, `.github/workflows/build-android-option-b.yml`, or any Companion APK routes.
+
+## Firebase Authentication & App Check (Play Integrity) Setup
+
+**Current status: NOT yet registered or enforced.** No `google-services.json`, Play Integrity project registration, or Firebase credentials are present in this repository. Never fabricate device integrity tokens or trust client-supplied device IDs/model names as proof of integrity.
+
+To enable real Android 12+ (and OEM-compatible) verification in a future release build:
+
+1. Register Android app package ID `com.ankita.studentaiassistant` in the Firebase Console and add the SHA-256 signing certificate fingerprints (both Play App Signing and upload/release keys).
+2. Enable **Google Play Integrity API** in the linked Google Cloud project and bind it inside **Firebase Console → App Check → Play Integrity**.
+3. Place the downloaded `google-services.json` locally/in CI secrets only (do **not** commit private server credentials or service account JSON into the repo or APK).
+4. Add the supported Android dependencies inside the generated Capacitor Gradle app (`student-ai-android/android/app/build.gradle`):
+   - `implementation platform('com.google.firebase:firebase-bom:<latest>')`
+   - `implementation 'com.google.firebase:firebase-auth'`
+   - `implementation 'com.google.firebase:firebase-appcheck-playintegrity'`
+5. Initialize `PlayIntegrityAppCheckProviderFactory` strictly in **release** builds (`!BuildConfig.DEBUG`). **Never** enable `DebugAppCheckProviderFactory` in production or release APKs.
+6. Attach the official SDK-issued Firebase ID token via `Authorization: Bearer <idToken>` and the App Check token via `X-Firebase-AppCheck: <appCheckToken>`, exchanging them with `POST /api/auth/session` and sending the resulting short-lived session token over `Sec-WebSocket-Protocol: ankita-auth.<token>` for `/api/live`.
+7. Test across Android 12+ devices and OEM ROMs (including devices with Google Play Services variations / sideloaded test tracks via Play Internal Testing, since Play Integrity evaluates store licensing and device integrity honestly).
+8. Only after **both** web and Android clients pass end-to-end verification, enable `FIREBASE_AUTH_REQUIRED=true`, `FIREBASE_APP_CHECK_ENFORCE=true`, and `APP_AUTH_MODE=required` on the backend alongside Secret Manager secrets.
+

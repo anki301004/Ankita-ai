@@ -1343,6 +1343,39 @@ export class ZeroCostApiManager {
     return true;
   }
 
+  public hasAnyConfiguredProvider(): boolean {
+    for (const p of this.providers.values()) {
+      if (!p.enabled) continue;
+      if (this.freeOnly && p.costClassification === "paid") continue;
+      if (this.isConfigured(p)) return true;
+    }
+    return false;
+  }
+
+  public hasConfiguredGemini(): boolean {
+    const p = this.providers.get("gemini");
+    if (!p || !p.enabled) return false;
+    if (this.freeOnly && p.costClassification === "paid") return false;
+    return this.isConfigured(p);
+  }
+
+  public getAvailableGeminiKey(): {
+    apiKey: string;
+    keyId: string;
+    source: "env" | "vault" | "runtime";
+  } | null {
+    const p = this.providers.get("gemini");
+    if (!p || !p.enabled) return null;
+    if (this.freeOnly && p.costClassification === "paid") return null;
+    const chosen = this.pickAvailableKey(p);
+    if (!chosen || !chosen.value.trim()) return null;
+    return {
+      apiKey: chosen.value.trim(),
+      keyId: chosen.id,
+      source: chosen.source,
+    };
+  }
+
   private resolveEndpoint(p: ProviderRecord): string {
     if (p.endpoint.includes("{ACCOUNT_ID}")) {
       return p.endpoint.replace("{ACCOUNT_ID}", encodeURIComponent(this.getAccountId(p)));

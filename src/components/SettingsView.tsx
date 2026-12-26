@@ -8,6 +8,7 @@ import type {
   AppPreferences,
   SecurityPermissions,
 } from "../types";
+import { AccountAuthCard } from "./AccountAuthCard";
 import { ApiManagerView } from "./ApiManagerView";
 import { PermissionsSection } from "./PermissionsSection";
 import { SecurityPrivacyView } from "./SecurityPrivacyView";
@@ -211,6 +212,8 @@ export function SettingsView({
             <span>Check</span>
           </button>
         </div>
+
+        <AccountAuthCard onNotify={onNotify} />
 
         {section === "apis" ? (
           <ApiManagerView onNotify={onNotify} />

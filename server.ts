@@ -2028,7 +2028,10 @@ const firebaseAuthMiddleware = createFirebaseAuthMiddleware({
 const firebaseSessionAuthMiddleware = createFirebaseAuthMiddleware({
   config: FIREBASE_SECURITY_CONFIG,
   verifier: firebaseAdminVerifier,
-  requireAuth: FIREBASE_SECURITY_CONFIG.authRequired || APP_AUTH_CONFIG.mode === "required",
+  requireAuth:
+    FIREBASE_SECURITY_CONFIG.isConfigured ||
+    FIREBASE_SECURITY_CONFIG.authRequired ||
+    APP_AUTH_CONFIG.mode === "required",
   allowAppSessionToken: false,
 });
 const appAuthMiddleware = createAppAuthMiddleware(APP_AUTH_CONFIG, {
@@ -2149,6 +2152,17 @@ function checkAdminRateLimit(req: express.Request, res: express.Response, maxPer
 app.post("/api/auth/session", firebaseSessionAuthMiddleware, (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   const verifiedUser = getAuthenticatedUser(req);
+  if (
+    !verifiedUser &&
+    (firebaseAdminVerifier.configured ||
+      FIREBASE_SECURITY_CONFIG.authRequired ||
+      APP_AUTH_CONFIG.mode === "required")
+  ) {
+    res.status(401).json({
+      error: "Authentication required. Sign in to obtain a verified Firebase ID token.",
+    });
+    return;
+  }
   const body = (req.body ?? {}) as { client?: unknown };
   const clientHint = verifiedUser
     ? `fb_${crypto.createHash("sha256").update(verifiedUser.uid).digest("hex").slice(0, 8)}`

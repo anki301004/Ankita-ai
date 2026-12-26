@@ -20,6 +20,7 @@ export interface FirebaseSecurityConfig {
   expectedAppId: string | null;
   serviceAccountJsonConfigured: boolean;
   googleAppCredentialsConfigured: boolean;
+  adcConfigured: boolean;
   authRequired: boolean;
   appCheckEnforce: boolean;
   checkRevoked: boolean;
@@ -81,14 +82,19 @@ export function resolveFirebaseSecurityConfig(
   const rawAdc = env.GOOGLE_APPLICATION_CREDENTIALS?.trim() || "";
   const serviceAccountJsonConfigured = rawServiceAccount.length > 0;
   const googleAppCredentialsConfigured = rawAdc.length > 0;
+  const adcConfigured =
+    googleAppCredentialsConfigured ||
+    parseBool(env.FIREBASE_USE_ADC, false) ||
+    Boolean(env.K_SERVICE?.trim());
   const isConfigured = Boolean(
-    projectId && (serviceAccountJsonConfigured || googleAppCredentialsConfigured)
+    projectId && (serviceAccountJsonConfigured || adcConfigured)
   );
   return {
     projectId,
     expectedAppId,
     serviceAccountJsonConfigured,
     googleAppCredentialsConfigured,
+    adcConfigured,
     authRequired: parseBool(env.FIREBASE_AUTH_REQUIRED, false),
     appCheckEnforce: parseBool(env.FIREBASE_APP_CHECK_ENFORCE, false),
     checkRevoked: parseBool(env.FIREBASE_CHECK_REVOKED, false),
@@ -162,7 +168,7 @@ function initFirebaseAdminApp(
       );
     }
 
-    if (config.googleAppCredentialsConfigured) {
+    if (config.adcConfigured) {
       return initializeApp(
         {
           credential: applicationDefault(),

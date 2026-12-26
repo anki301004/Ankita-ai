@@ -1,0 +1,33 @@
+// ============================================================================
+// ANKITA Student AI Assistant (com.ankita.studentaiassistant)
+// Optional Firebase Android + App Check (Play Integrity) Gradle hook.
+//
+// SAFETY:
+// - Does NOT run unless a REAL `google-services.json` downloaded from Firebase
+//   Console is placed at `student-ai-android/android/app/google-services.json`.
+// - Never fabricate google-services.json or ship debug providers in release builds.
+// - Release builds use Play Integrity strictly; debug builds use the debug provider.
+//
+// Usage (after registering com.ankita.studentaiassistant in Firebase Console):
+//   Add `apply from: "../../android-overlay/firebase-appcheck.gradle"` to
+//   `student-ai-android/android/app/build.gradle`.
+// ============================================================================
+
+def googleServicesFile = file("google-services.json")
+
+if (googleServicesFile.exists()) {
+    apply plugin: "com.google.gms.google-services"
+
+    dependencies {
+        // Firebase Android BoM (keeps versions aligned)
+        implementation platform("com.google.firebase:firebase-bom:33.10.0")
+        implementation "com.google.firebase:firebase-auth"
+        implementation "com.google.firebase:firebase-appcheck"
+
+        // Strictly separate production vs debug App Check providers
+        releaseImplementation "com.google.firebase:firebase-appcheck-playintegrity"
+        debugImplementation "com.google.firebase:firebase-appcheck-debug"
+    }
+} else {
+    logger.lifecycle("ANKITA Firebase: google-services.json not present; skipping Firebase/App Check plugin setup.")
+}

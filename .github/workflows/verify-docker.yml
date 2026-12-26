@@ -1,0 +1,174 @@
+name: Verify Production Dockerfile (No Push / No Deploy)
+
+on:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "package.json"
+      - "bun.lock"
+      - "server.ts"
+      - "src/**"
+      - "public/**"
+      - "index.html"
+      - "vite.config.ts"
+      - "tsconfig.json"
+      - "metadata.json"
+      - "favicon.ico"
+      - ".github/workflows/verify-docker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOCKER_BUILDKIT: "1"
+  IMAGE_TAG: "ankita-student-ai:ci-verify"
+
+jobs:
+  verify-dockerfile:
+    name: Build & Verify Cloud Run Production Image (Local Only)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Static Dockerfile & .dockerignore checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f Dockerfile || { echo "::error::Missing Dockerfile"; exit 1; }
+          test -f .dockerignore || { echo "::error::Missing .dockerignore"; exit 1; }
+          test -f bun.lock || { echo "::error::Missing bun.lock"; exit 1; }
+
+          # Require frozen-lockfile installs for both builder and prod-deps stages
+          FROZEN_COUNT="$(grep -c 'bun install --frozen-lockfile' Dockerfile || true)"
+          if [ "$FROZEN_COUNT" -lt 2 ]; then
+            echo "::error::Dockerfile must use 'bun install --frozen-lockfile' in both builder and prod-deps stages (found $FROZEN_COUNT)."
+            exit 1
+          fi
+
+          # Require non-root runtime user
+          grep -qE '^USER[[:space:]]+node' Dockerfile || {
+            echo "::error::Dockerfile must run as non-root USER node."
+            exit 1
+          }
+
+          # Verify .dockerignore excludes sensitive/non-runtime paths
+          for entry in \
+            ".ankita-secrets/" \
+            ".env" \
+            ".env.*" \
+            "node_modules/" \
+            "dist/" \
+            "student-ai-android/" \
+            "tests/" \
+            ".git/"; do
+            grep -qxF "$entry" .dockerignore || {
+              echo "::error::.dockerignore is missing required exclusion: $entry"
+              exit 1
+            }
+          done
+
+          echo "Static Dockerfile and .dockerignore checks passed (frozen_count=$FROZEN_COUNT)."
+
+      - name: Set up Docker Buildx (BuildKit)
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production image locally (never push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runner
+          push: false
+          load: true
+          tags: ${{ env.IMAGE_TAG }}
+          provenance: false
+          no-cache: false
+
+      - name: Verify runtime files, exclusions, Node 22, and non-root user
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh "${IMAGE_TAG}" -c '
+            set -eu
+            UID_VAL="$(id -u)"
+            if [ "$UID_VAL" = "0" ]; then
+              echo "ERROR: Container is running as root (uid=0)."
+              exit 1
+            fi
+            node -e "
+              const major = Number(process.versions.node.split(\".\")[0]);
+              if (major < 22) { console.error(\"Node >=22 required, got\", process.version); process.exit(1); }
+              console.log(\"Verified Node runtime:\", process.version, \"uid=\" + process.getuid());
+            "
+            for req_path in \
+              /app/package.json \
+              /app/dist/index.html \
+              /app/server.ts \
+              /app/src/server/apiManager.ts \
+              /app/src/server/appAuth.ts \
+              /app/src/server/firebaseAuth.ts \
+              /app/src/server/sharedRateLimit.ts \
+              /app/src/server/productionConfig.ts \
+              /app/src/lib/voiceCommands.ts \
+              /app/node_modules/express \
+              /app/node_modules/firebase-admin \
+              /app/node_modules/redis \
+              /app/node_modules/ws; do
+              test -e "$req_path" || { echo "ERROR: Missing runtime path: $req_path"; exit 1; }
+            done
+            for forbidden_path in \
+              /app/.env \
+              /app/.ankita-secrets \
+              /app/student-ai-android \
+              /app/tests \
+              /app/.git; do
+              if [ -e "$forbidden_path" ]; then
+                echo "ERROR: Forbidden path present in image: $forbidden_path"
+                exit 1
+              fi
+            done
+            echo "Verified required runtime files and exclusions."
+          '
+
+      - name: Smoke-test container startup and /api/health (no secrets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CONTAINER_NAME="ankita-ci-healthcheck"
+          docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+          docker run -d --name "$CONTAINER_NAME" \
+            -p 127.0.0.1:3000:3000 \
+            -e NODE_ENV=production \
+            -e PORT=3000 \
+            -e APP_AUTH_MODE=optional \
+            "${IMAGE_TAG}" >/dev/null
+
+          HEALTH_OK=0
+          for attempt in $(seq 1 20); do
+            if curl -fsS --max-time 3 http://127.0.0.1:3000/api/health | node -e '
+              const fs = require("fs");
+              const data = JSON.parse(fs.readFileSync(0, "utf8"));
+              if (data.ok !== true) process.exit(1);
+            '; then
+              HEALTH_OK=1
+              echo "Container /api/health responded ok=true on attempt $attempt."
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$HEALTH_OK" -ne 1 ]; then
+            echo "::error::Container failed /api/health check within timeout."
+            docker ps -a --filter "name=$CONTAINER_NAME"
+            exit 1
+          fi
+
+      - name: Clean up verification container
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f ankita-ci-healthcheck >/dev/null 2>&1 || true

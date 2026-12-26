@@ -1,7 +1,10 @@
 import { Capacitor } from "@capacitor/core";
 import { createRoot } from "react-dom/client";
 import App from "./App.tsx";
+import { initFirebaseWebAuth } from "./lib/firebaseClient";
 import "./index.css";
+
+initFirebaseWebAuth();
 
 createRoot(document.getElementById("root")!).render(<App />);
 

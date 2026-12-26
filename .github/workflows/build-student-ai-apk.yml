@@ -115,16 +115,26 @@ jobs:
           echo "RESOLVED_BUILD_MODE=$BUILD_MODE" >> "$GITHUB_ENV"
           echo "VITE_API_BASE_URL=$NORMALIZED_URL" >> "$GITHUB_ENV"
 
+      - name: Set up Bun 1.4.5 (root lockfile toolchain)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
       - name: Build original root React/Vite web application
         shell: bash
         env:
           VITE_API_BASE_URL: ${{ env.VITE_API_BASE_URL }}
         run: |
           set -euo pipefail
-          # Root repository currently has no package-lock.json, so use npm install.
-          npm install --no-audit --no-fund
-          npm run build
+          test -f bun.lock || { echo "::error::Root bun.lock is missing; refusing unlocked install."; exit 1; }
+          bun --version
+          bun install --frozen-lockfile
+          bun run build
           test -s dist/index.html || { echo "::error::Vite build did not produce non-empty dist/index.html"; exit 1; }
+          if find dist -maxdepth 3 \( -name '.env' -o -name '.env.*' -o -name '.ankita-secrets' \) | grep -q .; then
+            echo "::error::Forbidden secret/environment file detected inside dist/."
+            exit 1
+          fi
           if [ "${RESOLVED_BUILD_MODE}" = "production" ]; then
             grep -rqF "${VITE_API_BASE_URL}" dist/assets || {
               echo "::error::Production build output does not contain expected VITE_API_BASE_URL (${VITE_API_BASE_URL})."

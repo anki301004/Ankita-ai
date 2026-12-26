@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 
@@ -18,13 +20,22 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import org.json.JSONObject;
 
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Capacitor native device plugin replacing the standalone Companion App bridge.
- * Registered directly inside com.ankita.studentaiassistant.MainActivity.
+ * Capacitor native device plugin inside com.ankita.studentaiassistant.
+ *
+ * Phase F separation:
+ * - FloatingOverlayService owns overlay visibility and never requires RECORD_AUDIO.
+ * - WakeWordService exclusively owns microphone standby and never owns or hides the overlay.
+ * - Operations resolve ok=true ONLY after the target service confirms acceptance/completion
+ *   (bounded timeout avoids hanging calls if Android blocks or delays service startup).
  */
 @CapacitorPlugin(name = "AnkitaDevice")
 public class AnkitaDevicePlugin extends Plugin {
+
+    private static final long SERVICE_ACK_TIMEOUT_MS = 1800L;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private JSObject buildStatusObject() {
         Context context = getContext();
@@ -33,20 +44,27 @@ public class AnkitaDevicePlugin extends Plugin {
         obj.put("sdkInt", Build.VERSION.SDK_INT);
         obj.put("accessibilityEnabled", GestureAccessibilityService.isConnected());
         obj.put("activePackage", GestureAccessibilityService.getActivePackageName());
-        boolean canOverlay = true;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && context != null) {
-            canOverlay = Settings.canDrawOverlays(context);
-        }
+
+        boolean canOverlay = FloatingOverlayService.canDrawOverlay(context);
         obj.put("overlayPermissionGranted", canOverlay);
-        obj.put("overlayVisible", WakeWordService.isOverlayVisible());
-        obj.put("overlayExpanded", WakeWordService.isOverlayExpanded());
+        obj.put("overlayServiceRunning", FloatingOverlayService.isServiceRunning());
+        obj.put("overlayVisible", FloatingOverlayService.isOverlayVisible());
+        obj.put("overlayExpanded", FloatingOverlayService.isOverlayExpanded());
+        obj.put("overlayStatusMessage", FloatingOverlayService.getStatusMessage());
+        obj.put("overlayLastError", FloatingOverlayService.getLastError());
+
+        boolean hasMic = WakeWordService.hasRecordAudioPermission(context);
+        obj.put("recordAudioGranted", hasMic);
         obj.put("wakeServiceRunning", WakeWordService.isRunning());
         obj.put("wakeEngineState", WakeWordService.getEngineState());
         obj.put("wakeModelInstalled", WakeWordService.isModelInstalled());
+        obj.put("wakeDetectionOperational", WakeWordService.isDetectionOperational());
         obj.put("wakeStatusMessage", WakeWordService.getStatusMessage());
-        obj.put("muted", WakeWordService.isMuted());
-        obj.put("paused", WakeWordService.isPaused());
-        obj.put("recordAudioGranted", context != null && WakeWordService.hasRecordAudioPermission(context));
+        obj.put("wakeLastError", WakeWordService.getLastError());
+
+        obj.put("muted", FloatingOverlayService.isServiceRunning() ? FloatingOverlayService.isMuted() : WakeWordService.isMuted());
+        obj.put("paused", FloatingOverlayService.isServiceRunning() ? FloatingOverlayService.isPaused() : WakeWordService.isPaused());
+
         boolean ignoringBattery = false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && context != null) {
             PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
@@ -56,6 +74,25 @@ public class AnkitaDevicePlugin extends Plugin {
         }
         obj.put("batteryOptimizationIgnored", ignoringBattery);
         return obj;
+    }
+
+    private void resolveOnce(
+        PluginCall call,
+        AtomicBoolean settled,
+        boolean ok,
+        String errorCode,
+        String message
+    ) {
+        if (!settled.compareAndSet(false, true)) {
+            return;
+        }
+        mainHandler.post(() -> {
+            JSObject res = buildStatusObject();
+            res.put("ok", ok);
+            res.put("errorCode", errorCode != null ? errorCode : (ok ? "NONE" : "ERROR"));
+            res.put("message", message != null ? message : "");
+            call.resolve(res);
+        });
     }
 
     @PluginMethod
@@ -97,7 +134,6 @@ public class AnkitaDevicePlugin extends Plugin {
 
         GestureAccessibilityService.ActionOutcome outcome;
 
-        // 1. Hardware / public Intent actions that do not strictly require AccessibilityService
         if ("flashlight".equals(action) || "set_flashlight".equals(action) || "torch".equals(action)) {
             outcome = GestureAccessibilityService.setFlashlightStatic(context, text);
             resolveOutcome(call, outcome);
@@ -149,7 +185,6 @@ public class AnkitaDevicePlugin extends Plugin {
             return;
         }
 
-        // 2. Actions requiring the internal GestureAccessibilityService
         GestureAccessibilityService svc = GestureAccessibilityService.getInstance();
         if (svc == null || !GestureAccessibilityService.isConnected()) {
             resolveOutcome(
@@ -165,25 +200,19 @@ public class AnkitaDevicePlugin extends Plugin {
 
         switch (action) {
             case "tap":
-                if (x == null || y == null) {
-                    outcome = new GestureAccessibilityService.ActionOutcome(false, "INVALID_INPUT", "Missing tap coordinates.");
-                } else {
-                    outcome = svc.tapNormalized(x, y, safeDuration > 0 ? safeDuration : 80L);
-                }
+                outcome = (x == null || y == null)
+                    ? new GestureAccessibilityService.ActionOutcome(false, "INVALID_INPUT", "Missing tap coordinates.")
+                    : svc.tapNormalized(x, y, safeDuration > 0 ? safeDuration : 80L);
                 break;
             case "long_press":
-                if (x == null || y == null) {
-                    outcome = new GestureAccessibilityService.ActionOutcome(false, "INVALID_INPUT", "Missing long press coordinates.");
-                } else {
-                    outcome = svc.longPressNormalized(x, y, safeDuration > 0 ? safeDuration : 650L);
-                }
+                outcome = (x == null || y == null)
+                    ? new GestureAccessibilityService.ActionOutcome(false, "INVALID_INPUT", "Missing long press coordinates.")
+                    : svc.longPressNormalized(x, y, safeDuration > 0 ? safeDuration : 650L);
                 break;
             case "swipe":
-                if (x == null || y == null || endX == null || endY == null) {
-                    outcome = new GestureAccessibilityService.ActionOutcome(false, "INVALID_INPUT", "Missing swipe coordinates.");
-                } else {
-                    outcome = svc.swipeNormalized(x, y, endX, endY, safeDuration > 0 ? safeDuration : 320L);
-                }
+                outcome = (x == null || y == null || endX == null || endY == null)
+                    ? new GestureAccessibilityService.ActionOutcome(false, "INVALID_INPUT", "Missing swipe coordinates.")
+                    : svc.swipeNormalized(x, y, endX, endY, safeDuration > 0 ? safeDuration : 320L);
                 break;
             case "scroll_down":
                 outcome = svc.scrollDown();
@@ -258,15 +287,9 @@ public class AnkitaDevicePlugin extends Plugin {
     public void openOverlaySettings(PluginCall call) {
         try {
             Context context = getContext();
-            Intent intent;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                intent = new Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:" + context.getPackageName())
-                );
-            } else {
-                intent = new Intent(Settings.ACTION_SETTINGS);
-            }
+            Intent intent = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                ? new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.getPackageName()))
+                : new Intent(Settings.ACTION_SETTINGS);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
             JSObject res = new JSObject();
@@ -281,12 +304,9 @@ public class AnkitaDevicePlugin extends Plugin {
     public void openBatteryOptimizationSettings(PluginCall call) {
         try {
             Context context = getContext();
-            Intent intent;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
-            } else {
-                intent = new Intent(Settings.ACTION_SETTINGS);
-            }
+            Intent intent = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                ? new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                : new Intent(Settings.ACTION_SETTINGS);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
             JSObject res = new JSObject();
@@ -307,23 +327,42 @@ public class AnkitaDevicePlugin extends Plugin {
         if (!WakeWordService.hasRecordAudioPermission(context)) {
             JSObject res = buildStatusObject();
             res.put("ok", false);
-            res.put("message", "Grant Microphone permission first before enabling Background Wake Word.");
+            res.put("errorCode", "MIC_PERMISSION_DENIED");
+            res.put("message", "Grant Microphone permission first before starting Background Wake Word.");
             call.resolve(res);
             return;
         }
+        if (WakeWordService.isRunning()) {
+            JSObject res = buildStatusObject();
+            res.put("ok", true);
+            res.put("errorCode", "NONE");
+            res.put("message", WakeWordService.getStatusMessage());
+            call.resolve(res);
+            return;
+        }
+
+        AtomicBoolean settled = new AtomicBoolean(false);
+        Runnable timeoutTask = () -> resolveOnce(
+            call,
+            settled,
+            false,
+            "START_TIMEOUT",
+            "Wake-word service did not confirm startup in time."
+        );
+        WakeWordService.setPendingStartCallback((ok, errorCode, message) -> {
+            mainHandler.removeCallbacks(timeoutTask);
+            resolveOnce(call, settled, ok, errorCode, message);
+        });
+        mainHandler.postDelayed(timeoutTask, SERVICE_ACK_TIMEOUT_MS);
+
         try {
             Intent intent = new Intent(context, WakeWordService.class);
             intent.setAction(WakeWordService.ACTION_START);
             ContextCompat.startForegroundService(context, intent);
-            JSObject res = buildStatusObject();
-            res.put("ok", true);
-            res.put("message", "Started ANKITA background voice service.");
-            call.resolve(res);
         } catch (Exception e) {
-            JSObject res = buildStatusObject();
-            res.put("ok", false);
-            res.put("message", "Could not start voice service: " + safeMsg(e));
-            call.resolve(res);
+            mainHandler.removeCallbacks(timeoutTask);
+            WakeWordService.setPendingStartCallback(null);
+            resolveOnce(call, settled, false, "FOREGROUND_START_FAILED", "Could not start wake-word service: " + safeMsg(e));
         }
     }
 
@@ -334,16 +373,38 @@ public class AnkitaDevicePlugin extends Plugin {
             call.reject("Context unavailable");
             return;
         }
+        if (!WakeWordService.isRunning()) {
+            JSObject res = buildStatusObject();
+            res.put("ok", true);
+            res.put("errorCode", "NONE");
+            res.put("message", "Wake-word service is already stopped.");
+            call.resolve(res);
+            return;
+        }
+
+        AtomicBoolean settled = new AtomicBoolean(false);
+        Runnable timeoutTask = () -> resolveOnce(
+            call,
+            settled,
+            false,
+            "STOP_TIMEOUT",
+            "Wake-word service did not confirm shutdown in time."
+        );
+        WakeWordService.setPendingStopCallback((ok, errorCode, message) -> {
+            mainHandler.removeCallbacks(timeoutTask);
+            resolveOnce(call, settled, ok, errorCode, message);
+        });
+        mainHandler.postDelayed(timeoutTask, SERVICE_ACK_TIMEOUT_MS);
+
         try {
             Intent intent = new Intent(context, WakeWordService.class);
             intent.setAction(WakeWordService.ACTION_STOP);
             context.startService(intent);
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            mainHandler.removeCallbacks(timeoutTask);
+            WakeWordService.setPendingStopCallback(null);
+            resolveOnce(call, settled, false, "STOP_FAILED", "Could not stop wake-word service: " + safeMsg(e));
         }
-        JSObject res = buildStatusObject();
-        res.put("ok", true);
-        res.put("message", "Stopped ANKITA background voice service.");
-        call.resolve(res);
     }
 
     @PluginMethod
@@ -353,33 +414,46 @@ public class AnkitaDevicePlugin extends Plugin {
             call.reject("Context unavailable");
             return;
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
+        // Strictly check SYSTEM_ALERT_WINDOW only — NEVER require RECORD_AUDIO.
+        if (!FloatingOverlayService.canDrawOverlay(context)) {
             JSObject res = buildStatusObject();
             res.put("ok", false);
+            res.put("errorCode", "OVERLAY_PERMISSION_DENIED");
             res.put("message", "Grant Display over other apps permission first.");
             call.resolve(res);
             return;
         }
-        if (!WakeWordService.hasRecordAudioPermission(context)) {
+        if (FloatingOverlayService.isServiceRunning() && FloatingOverlayService.isOverlayVisible()) {
             JSObject res = buildStatusObject();
-            res.put("ok", false);
-            res.put("message", "Grant Microphone permission first before starting the floating voice orb.");
+            res.put("ok", true);
+            res.put("errorCode", "NONE");
+            res.put("message", "Floating ANKITA voice orb is already visible.");
             call.resolve(res);
             return;
         }
+
+        AtomicBoolean settled = new AtomicBoolean(false);
+        Runnable timeoutTask = () -> resolveOnce(
+            call,
+            settled,
+            false,
+            "START_TIMEOUT",
+            "Floating overlay service did not confirm orb attachment in time."
+        );
+        FloatingOverlayService.setPendingShowCallback((ok, errorCode, message) -> {
+            mainHandler.removeCallbacks(timeoutTask);
+            resolveOnce(call, settled, ok, errorCode, message);
+        });
+        mainHandler.postDelayed(timeoutTask, SERVICE_ACK_TIMEOUT_MS);
+
         try {
-            Intent intent = new Intent(context, WakeWordService.class);
-            intent.setAction(WakeWordService.ACTION_SHOW_OVERLAY);
+            Intent intent = new Intent(context, FloatingOverlayService.class);
+            intent.setAction(FloatingOverlayService.ACTION_SHOW);
             ContextCompat.startForegroundService(context, intent);
-            JSObject res = buildStatusObject();
-            res.put("ok", true);
-            res.put("message", "Showing floating ANKITA voice orb.");
-            call.resolve(res);
         } catch (Exception e) {
-            JSObject res = buildStatusObject();
-            res.put("ok", false);
-            res.put("message", "Could not show floating orb: " + safeMsg(e));
-            call.resolve(res);
+            mainHandler.removeCallbacks(timeoutTask);
+            FloatingOverlayService.setPendingShowCallback(null);
+            resolveOnce(call, settled, false, "FOREGROUND_START_FAILED", "Could not show floating orb: " + safeMsg(e));
         }
     }
 
@@ -390,16 +464,38 @@ public class AnkitaDevicePlugin extends Plugin {
             call.reject("Context unavailable");
             return;
         }
-        try {
-            Intent intent = new Intent(context, WakeWordService.class);
-            intent.setAction(WakeWordService.ACTION_HIDE_OVERLAY);
-            context.startService(intent);
-        } catch (Exception ignored) {
+        if (!FloatingOverlayService.isServiceRunning() && !FloatingOverlayService.isOverlayVisible()) {
+            JSObject res = buildStatusObject();
+            res.put("ok", true);
+            res.put("errorCode", "NONE");
+            res.put("message", "Floating ANKITA voice orb is already hidden.");
+            call.resolve(res);
+            return;
         }
-        JSObject res = buildStatusObject();
-        res.put("ok", true);
-        res.put("message", "Hidden floating ANKITA voice orb.");
-        call.resolve(res);
+
+        AtomicBoolean settled = new AtomicBoolean(false);
+        Runnable timeoutTask = () -> resolveOnce(
+            call,
+            settled,
+            false,
+            "HIDE_TIMEOUT",
+            "Floating overlay service did not confirm hide in time."
+        );
+        FloatingOverlayService.setPendingHideCallback((ok, errorCode, message) -> {
+            mainHandler.removeCallbacks(timeoutTask);
+            resolveOnce(call, settled, ok, errorCode, message);
+        });
+        mainHandler.postDelayed(timeoutTask, SERVICE_ACK_TIMEOUT_MS);
+
+        try {
+            Intent intent = new Intent(context, FloatingOverlayService.class);
+            intent.setAction(FloatingOverlayService.ACTION_HIDE);
+            context.startService(intent);
+        } catch (Exception e) {
+            mainHandler.removeCallbacks(timeoutTask);
+            FloatingOverlayService.setPendingHideCallback(null);
+            resolveOnce(call, settled, false, "HIDE_FAILED", "Could not hide floating orb: " + safeMsg(e));
+        }
     }
 
     @PluginMethod
@@ -415,33 +511,53 @@ public class AnkitaDevicePlugin extends Plugin {
             return;
         }
         String command = call.getString("command", "");
-        String action;
-        if ("toggle_mute".equals(command)) {
-            action = WakeWordService.ACTION_TOGGLE_MUTE;
-        } else if ("toggle_pause".equals(command)) {
-            action = WakeWordService.ACTION_TOGGLE_PAUSE;
-        } else if ("expand".equals(command)) {
-            action = WakeWordService.ACTION_EXPAND_OVERLAY;
-        } else if ("collapse".equals(command)) {
-            action = WakeWordService.ACTION_COLLAPSE_OVERLAY;
-        } else if ("hide".equals(command)) {
-            action = WakeWordService.ACTION_HIDE_OVERLAY;
-        } else if ("show".equals(command)) {
+        if ("show".equals(command)) {
             showOverlay(call);
             return;
+        }
+        if ("hide".equals(command)) {
+            hideOverlay(call);
+            return;
+        }
+
+        String action;
+        if ("toggle_mute".equals(command)) {
+            action = FloatingOverlayService.ACTION_TOGGLE_MUTE;
+        } else if ("toggle_pause".equals(command)) {
+            action = FloatingOverlayService.ACTION_TOGGLE_PAUSE;
+        } else if ("expand".equals(command)) {
+            action = FloatingOverlayService.ACTION_EXPAND;
+        } else if ("collapse".equals(command)) {
+            action = FloatingOverlayService.ACTION_COLLAPSE;
         } else {
             call.reject("Unsupported overlay command: " + command);
             return;
         }
+
+        if (!FloatingOverlayService.isServiceRunning()) {
+            JSObject res = buildStatusObject();
+            res.put("ok", false);
+            res.put("errorCode", "OVERLAY_NOT_RUNNING");
+            res.put("message", "Floating overlay is not currently active.");
+            call.resolve(res);
+            return;
+        }
+
         try {
-            Intent intent = new Intent(context, WakeWordService.class);
+            Intent intent = new Intent(context, FloatingOverlayService.class);
             intent.setAction(action);
             context.startService(intent);
-        } catch (Exception ignored) {
+            JSObject res = buildStatusObject();
+            res.put("ok", true);
+            res.put("errorCode", "NONE");
+            call.resolve(res);
+        } catch (Exception e) {
+            JSObject res = buildStatusObject();
+            res.put("ok", false);
+            res.put("errorCode", "CONTROL_FAILED");
+            res.put("message", "Could not send overlay command: " + safeMsg(e));
+            call.resolve(res);
         }
-        JSObject res = buildStatusObject();
-        res.put("ok", true);
-        call.resolve(res);
     }
 
     private static String safeMsg(Exception e) {

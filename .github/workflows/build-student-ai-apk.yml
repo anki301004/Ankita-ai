@@ -182,6 +182,7 @@ jobs:
             AudioFocusController.java \
             WakeWordEngine.java \
             FloatingVoiceOverlayController.java \
+            FloatingOverlayService.java \
             GestureAccessibilityService.java \
             WakeWordService.java; do
             test -f "$JAVA_SRC_DIR/$java_file" || { echo "::error::Missing $JAVA_SRC_DIR/$java_file"; exit 1; }
@@ -201,6 +202,7 @@ jobs:
             android.permission.CAMERA \
             android.permission.POST_NOTIFICATIONS \
             android.permission.FOREGROUND_SERVICE \
+            android.permission.FOREGROUND_SERVICE_SPECIAL_USE \
             android.permission.FOREGROUND_SERVICE_MICROPHONE \
             android.permission.SYSTEM_ALERT_WINDOW \
             com.android.alarm.permission.SET_ALARM; do
@@ -210,8 +212,9 @@ jobs:
             }
           done
           grep -q 'GestureAccessibilityService' android/app/src/main/AndroidManifest.xml
+          grep -q 'FloatingOverlayService' android/app/src/main/AndroidManifest.xml
           grep -q 'WakeWordService' android/app/src/main/AndroidManifest.xml
-          echo "Applied ANKITA adaptive launcher icons, dark system bar theme, manifest permissions, AnkitaPermissionsPlugin, AnkitaDevicePlugin, GestureAccessibilityService, and WakeWordService"
+          echo "Applied ANKITA adaptive launcher icons, dark system bar theme, manifest permissions, AnkitaPermissionsPlugin, AnkitaDevicePlugin, GestureAccessibilityService, FloatingOverlayService, and WakeWordService"
 
       - name: Build Debug APK with Gradle
         working-directory: student-ai-android/android
@@ -269,6 +272,7 @@ jobs:
             "android.permission.CAMERA" \
             "android.permission.POST_NOTIFICATIONS" \
             "android.permission.FOREGROUND_SERVICE" \
+            "android.permission.FOREGROUND_SERVICE_SPECIAL_USE" \
             "android.permission.FOREGROUND_SERVICE_MICROPHONE" \
             "android.permission.SYSTEM_ALERT_WINDOW" \
             "com.android.alarm.permission.SET_ALARM"; do

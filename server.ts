@@ -1755,6 +1755,93 @@ function formatApiError(err: unknown): { status: number; message: string } {
 }
 
 const app = express();
+
+const CAPACITOR_ANDROID_ORIGIN = "https://localhost";
+const ALLOWED_CORS_ORIGINS = new Set<string>([CAPACITOR_ANDROID_ORIGIN]);
+const CONFIGURED_APP_ORIGIN = (() => {
+  const raw = process.env.APP_URL?.trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+})();
+
+function getFirstHeaderValue(value: string | string[] | undefined): string {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== "string") return "";
+  return raw.split(",")[0]?.trim() || "";
+}
+
+function isSameOriginApiRequest(req: express.Request, originHeader: string): boolean {
+  try {
+    const parsed = new URL(originHeader);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    const normalizedOrigin = parsed.origin.toLowerCase();
+    if (CONFIGURED_APP_ORIGIN && normalizedOrigin === CONFIGURED_APP_ORIGIN) {
+      return true;
+    }
+
+    const originHost = parsed.host.toLowerCase();
+    const forwardedHost = getFirstHeaderValue(req.headers["x-forwarded-host"]).toLowerCase();
+    const hostHeader = getFirstHeaderValue(req.headers.host).toLowerCase();
+    const forwardedProto = getFirstHeaderValue(req.headers["x-forwarded-proto"]).toLowerCase();
+
+    if (forwardedHost && originHost === forwardedHost) {
+      if (forwardedProto && `${forwardedProto}:` !== parsed.protocol) {
+        return false;
+      }
+      return true;
+    }
+    if (hostHeader && originHost === hostHeader) {
+      if (forwardedProto && `${forwardedProto}:` !== parsed.protocol) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+app.use("/api", (req, res, next) => {
+  res.vary("Origin");
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+
+  if (!origin) {
+    next();
+    return;
+  }
+
+  if (ALLOWED_CORS_ORIGINS.has(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", CAPACITOR_ANDROID_ORIGIN);
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    next();
+    return;
+  }
+
+  if (req.method !== "OPTIONS" && isSameOriginApiRequest(req, origin)) {
+    next();
+    return;
+  }
+
+  if (req.method === "OPTIONS") {
+    res.status(403).end();
+    return;
+  }
+
+  res.status(403).json({ error: "Origin not allowed." });
+});
+
 app.use(express.json({ limit: "10mb" }));
 
 const apiManager = new ZeroCostApiManager({

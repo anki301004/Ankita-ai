@@ -1,6 +1,6 @@
 {
   "id": "/",
-  "name": "ANKITA — Personal AI Assistant",
+  "name": "ANKITA Student AI Assistant",
   "short_name": "ANKITA",
   "description": "Hands-free multi-agent AI assistant with wake-word activation, live voice, web search, and offline tools for any device.",
   "start_url": "/",

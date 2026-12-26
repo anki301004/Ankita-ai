@@ -6,16 +6,24 @@ export interface NativeDeviceStatus {
   sdkInt: number | null;
   accessibilityEnabled: boolean;
   activePackage: string | null;
+  // Floating overlay (independent of microphone / WakeWordService)
   overlayPermissionGranted: boolean;
+  overlayServiceRunning: boolean;
   overlayVisible: boolean;
   overlayExpanded: boolean;
+  overlayStatusMessage: string;
+  overlayLastError: string | null;
+  // Wake-word standby (independent of FloatingOverlayService)
+  recordAudioGranted: boolean;
   wakeServiceRunning: boolean;
   wakeEngineState: string;
   wakeModelInstalled: boolean;
+  /** Always false unless a real offline keyword inference engine + model are running. */
+  wakeDetectionOperational: boolean;
   wakeStatusMessage: string;
+  wakeLastError: string | null;
   muted: boolean;
   paused: boolean;
-  recordAudioGranted: boolean;
   batteryOptimizationIgnored: boolean;
   checkedAt: number;
 }
@@ -103,15 +111,20 @@ export function createWebFallbackDeviceStatus(checkedAt = Date.now()): NativeDev
     accessibilityEnabled: false,
     activePackage: null,
     overlayPermissionGranted: false,
+    overlayServiceRunning: false,
     overlayVisible: false,
     overlayExpanded: false,
+    overlayStatusMessage: "Floating orb is available inside the Android APK.",
+    overlayLastError: null,
+    recordAudioGranted: false,
     wakeServiceRunning: false,
     wakeEngineState: "DISABLED",
     wakeModelInstalled: false,
-    wakeStatusMessage: "Native background device control is available inside the Android APK.",
+    wakeDetectionOperational: false,
+    wakeStatusMessage: "Background wake-word standby is available inside the Android APK.",
+    wakeLastError: null,
     muted: false,
     paused: false,
-    recordAudioGranted: false,
     batteryOptimizationIgnored: false,
     checkedAt,
   };
@@ -130,6 +143,16 @@ export function normalizeNativeDeviceStatus(
       ? raw.activePackage.trim()
       : null;
 
+  const wakeServiceRunning = Boolean(raw.wakeServiceRunning);
+  const wakeModelInstalled = Boolean(raw.wakeModelInstalled);
+  // Strict truthfulness guard: detection can never be operational without both a running service and an installed model.
+  const wakeDetectionOperational =
+    wakeServiceRunning && wakeModelInstalled && Boolean(raw.wakeDetectionOperational);
+
+  const overlayVisible = Boolean(raw.overlayVisible);
+  const overlayServiceRunning =
+    Boolean(raw.overlayServiceRunning) || overlayVisible;
+
   return {
     platform: raw.platform === "android" ? "android" : "web",
     nativeBridgeAvailable: raw.platform === "android",
@@ -137,21 +160,81 @@ export function normalizeNativeDeviceStatus(
     accessibilityEnabled: Boolean(raw.accessibilityEnabled),
     activePackage: activePkg,
     overlayPermissionGranted: Boolean(raw.overlayPermissionGranted),
-    overlayVisible: Boolean(raw.overlayVisible),
-    overlayExpanded: Boolean(raw.overlayExpanded),
-    wakeServiceRunning: Boolean(raw.wakeServiceRunning),
+    overlayServiceRunning,
+    overlayVisible,
+    overlayExpanded: overlayVisible && Boolean(raw.overlayExpanded),
+    overlayStatusMessage:
+      typeof raw.overlayStatusMessage === "string" && raw.overlayStatusMessage.trim().length > 0
+        ? raw.overlayStatusMessage
+        : overlayVisible
+          ? "Visible"
+          : "Hidden",
+    overlayLastError:
+      typeof raw.overlayLastError === "string" && raw.overlayLastError.trim().length > 0
+        ? raw.overlayLastError.trim()
+        : null,
+    recordAudioGranted: Boolean(raw.recordAudioGranted),
+    wakeServiceRunning,
     wakeEngineState: typeof raw.wakeEngineState === "string" ? raw.wakeEngineState : "DISABLED",
-    wakeModelInstalled: Boolean(raw.wakeModelInstalled),
+    wakeModelInstalled,
+    wakeDetectionOperational,
     wakeStatusMessage:
       typeof raw.wakeStatusMessage === "string" && raw.wakeStatusMessage.trim().length > 0
         ? raw.wakeStatusMessage
         : "Stopped",
+    wakeLastError:
+      typeof raw.wakeLastError === "string" && raw.wakeLastError.trim().length > 0
+        ? raw.wakeLastError.trim()
+        : null,
     muted: Boolean(raw.muted),
     paused: Boolean(raw.paused),
-    recordAudioGranted: Boolean(raw.recordAudioGranted),
     batteryOptimizationIgnored: Boolean(raw.batteryOptimizationIgnored),
     checkedAt,
   };
+}
+
+export function getOverlayDisplayState(status: NativeDeviceStatus | null): {
+  label: string;
+  active: boolean;
+} {
+  if (!status?.nativeBridgeAvailable) {
+    return { label: "Android APK only", active: false };
+  }
+  if (!status.overlayPermissionGranted) {
+    return { label: "Permission needed", active: false };
+  }
+  if (status.overlayVisible) {
+    return { label: status.overlayExpanded ? "Visible (Expanded)" : "Visible", active: true };
+  }
+  if (status.overlayServiceRunning) {
+    return { label: "Starting", active: false };
+  }
+  return { label: "Permitted (Hidden)", active: false };
+}
+
+export function getWakeWordDisplayState(status: NativeDeviceStatus | null): {
+  label: string;
+  active: boolean;
+} {
+  if (!status?.nativeBridgeAvailable) {
+    return { label: "Android APK only", active: false };
+  }
+  if (!status.recordAudioGranted && !status.wakeServiceRunning) {
+    return { label: "Mic permission needed", active: false };
+  }
+  if (!status.wakeServiceRunning) {
+    return {
+      label: status.wakeModelInstalled ? "Stopped (Model found)" : "Stopped",
+      active: false,
+    };
+  }
+  if (status.wakeDetectionOperational) {
+    return { label: "Listening (Active)", active: true };
+  }
+  if (status.wakeModelInstalled) {
+    return { label: "Running · Inference Pending", active: false };
+  }
+  return { label: "Running · No Model", active: false };
 }
 
 export function normalizeNativeActionResult(
@@ -399,14 +482,30 @@ export async function hideNativeVoiceOverlay(): Promise<{
 
 export async function controlNativeVoiceOverlay(
   command: OverlayControlCommand
-): Promise<NativeDeviceStatus> {
+): Promise<{
+  ok: boolean;
+  message: string;
+  status: NativeDeviceStatus;
+}> {
   if (!isNativeAndroid()) {
-    return createWebFallbackDeviceStatus();
+    return {
+      ok: false,
+      message: "Floating voice orb is only available inside the Android APK.",
+      status: createWebFallbackDeviceStatus(),
+    };
   }
   try {
     const raw = await AnkitaDevice.controlVoiceOverlay({ command });
-    return normalizeNativeDeviceStatus(raw);
-  } catch {
-    return createWebFallbackDeviceStatus();
+    return {
+      ok: Boolean(raw?.ok),
+      message: typeof raw?.message === "string" ? raw.message : "Overlay command processed.",
+      status: normalizeNativeDeviceStatus(raw),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : "Could not control floating voice orb.",
+      status: createWebFallbackDeviceStatus(),
+    };
   }
 }

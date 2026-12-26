@@ -25,7 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { AI_AGENTS } from "../lib/agents";
-import { apiFetch, resolveWebSocketUrl } from "../lib/api";
+import { apiFetch, getApiBaseUrl, resolveWebSocketUrl } from "../lib/api";
 import {
   computeRmsLevel,
   downsampleFloat32,
@@ -35,6 +35,7 @@ import {
 import {
   getNativeDeviceStatus,
   hideNativeVoiceOverlay,
+  isAndroidNativeDeviceAvailable,
   openNativeAccessibilitySettings,
   openNativeOverlaySettings,
   showNativeVoiceOverlay,
@@ -276,9 +277,11 @@ export function VoiceAgentPanel({
     };
     refreshNative();
     window.addEventListener("ankita-permissions-refresh", refreshNative);
+    window.addEventListener("ankita-device-status-changed", refreshNative);
     return () => {
       active = false;
       window.removeEventListener("ankita-permissions-refresh", refreshNative);
+      window.removeEventListener("ankita-device-status-changed", refreshNative);
     };
   }, []);
 
@@ -386,15 +389,20 @@ export function VoiceAgentPanel({
     }
 
     if (wsRef.current) {
+      const wsToClose = wsRef.current;
+      wsRef.current = null;
       try {
-        if (wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: "stop" }));
+        wsToClose.onopen = null;
+        wsToClose.onmessage = null;
+        wsToClose.onerror = null;
+        wsToClose.onclose = null;
+        if (wsToClose.readyState === WebSocket.OPEN) {
+          wsToClose.send(JSON.stringify({ type: "stop" }));
         }
-        wsRef.current.close();
+        wsToClose.close();
       } catch {
         // Ignore
       }
-      wsRef.current = null;
     }
 
     setIsDeepThinking(false);
@@ -648,8 +656,18 @@ export function VoiceAgentPanel({
 
   const startSession = async (overrideMode?: LiveMode) => {
     const modeToUse = overrideMode ?? liveMode;
+    cleanup();
     setErrorMsg(null);
     setInterimText("");
+
+    if (isAndroidNativeDeviceAvailable() && !getApiBaseUrl()) {
+      setErrorMsg(
+        "No HTTPS backend URL is configured in this APK build (VITE_API_BASE_URL is empty). Rebuild with your deployed backend URL to use Live Voice."
+      );
+      setStatus("error");
+      return;
+    }
+
     setStatus("connecting");
 
     try {
@@ -951,9 +969,10 @@ export function VoiceAgentPanel({
     }
     setOverlayBusy(true);
     try {
-      const res = nativeStatus.overlayVisible
-        ? await hideNativeVoiceOverlay()
-        : await showNativeVoiceOverlay();
+      const res =
+        nativeStatus.overlayVisible || nativeStatus.overlayServiceRunning
+          ? await hideNativeVoiceOverlay()
+          : await showNativeVoiceOverlay();
       setNativeStatus(res.status);
       if (!res.ok) setOverlayNote(res.message);
     } finally {
@@ -1385,15 +1404,17 @@ export function VoiceAgentPanel({
                           ? "Allow Orb"
                           : nativeStatus.overlayVisible
                             ? "Hide Orb"
-                            : "Floating Orb"}
+                            : nativeStatus.overlayServiceRunning
+                              ? "Hide Orb (Starting)"
+                              : "Floating Orb"}
                       </span>
                     </button>
                   </div>
                 )}
               </div>
-              {overlayNote && (
+              {(overlayNote || nativeStatus?.overlayLastError) && (
                 <p className="mt-1.5 text-[10px] text-amber-700 dark:text-amber-300">
-                  {overlayNote}
+                  {overlayNote || nativeStatus?.overlayLastError}
                 </p>
               )}
             </div>

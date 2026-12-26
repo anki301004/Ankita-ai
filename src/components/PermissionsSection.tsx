@@ -24,6 +24,8 @@ import {
 } from "../lib/devicePermissions";
 import {
   getNativeDeviceStatus,
+  getOverlayDisplayState,
+  getWakeWordDisplayState,
   hideNativeVoiceOverlay,
   openNativeAccessibilitySettings,
   openNativeBatteryOptimizationSettings,
@@ -139,11 +141,13 @@ export function PermissionsSection({ onNotify }: PermissionsSectionProps) {
     };
 
     window.addEventListener("ankita-permissions-refresh", handleRefresh);
+    window.addEventListener("ankita-device-status-changed", handleRefresh);
     window.addEventListener("focus", handleRefresh);
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       window.removeEventListener("ankita-permissions-refresh", handleRefresh);
+      window.removeEventListener("ankita-device-status-changed", handleRefresh);
       window.removeEventListener("focus", handleRefresh);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
@@ -195,15 +199,19 @@ export function PermissionsSection({ onNotify }: PermissionsSectionProps) {
     if (!nativeStatus?.nativeBridgeAvailable) return;
     setBusyControl("overlay");
     try {
-      const res = nativeStatus.overlayVisible
-        ? await hideNativeVoiceOverlay()
-        : await showNativeVoiceOverlay();
+      const res =
+        nativeStatus.overlayVisible || nativeStatus.overlayServiceRunning
+          ? await hideNativeVoiceOverlay()
+          : await showNativeVoiceOverlay();
       setNativeStatus(res.status);
       onNotify(res.message);
     } finally {
       setBusyControl(null);
     }
   };
+
+  const overlayDisplay = getOverlayDisplayState(nativeStatus);
+  const wakeDisplay = getWakeWordDisplayState(nativeStatus);
 
   return (
     <div className="space-y-5">
@@ -417,26 +425,23 @@ export function PermissionsSection({ onNotify }: PermissionsSectionProps) {
                   </p>
                   <span
                     className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-medium ${
-                      nativeStatus?.overlayVisible
+                      overlayDisplay.active
                         ? statusBadgeClass("granted")
-                        : nativeStatus?.overlayPermissionGranted
-                          ? statusBadgeClass("prompt")
-                          : statusBadgeClass("prompt")
+                        : statusBadgeClass("prompt")
                     }`}
                   >
-                    {nativeStatus?.nativeBridgeAvailable
-                      ? nativeStatus.overlayVisible
-                        ? "Visible"
-                        : nativeStatus.overlayPermissionGranted
-                          ? "Permitted (Hidden)"
-                          : "Permission needed"
-                      : "Android APK only"}
+                    {overlayDisplay.label}
                   </span>
                 </div>
                 <p className="mt-0.5 text-[11px] text-[#525C6E] dark:text-[#94A3B8]">
-                  Draggable edge-snapping orb to talk, mute, pause, or reopen ANKITA from any app.
+                  Draggable edge-snapping orb to reopen or control ANKITA from any app. Works independently — no microphone permission required.
                   <span className="ml-2 font-mono text-[10px] opacity-75">SYSTEM_ALERT_WINDOW</span>
                 </p>
+                {nativeStatus?.nativeBridgeAvailable && nativeStatus.overlayLastError && (
+                  <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                    {nativeStatus.overlayLastError}
+                  </p>
+                )}
               </div>
             </div>
             {nativeStatus?.nativeBridgeAvailable && (
@@ -457,7 +462,9 @@ export function PermissionsSection({ onNotify }: PermissionsSectionProps) {
                     onClick={() => void handleToggleOverlay()}
                     className="inline-flex min-h-[34px] items-center rounded-lg bg-[#0F5C6E] px-3 text-xs font-semibold text-white hover:bg-[#0B4654] disabled:opacity-60 dark:bg-[#22D3EE] dark:text-[#05070D] dark:hover:bg-[#67E8F9]"
                   >
-                    {nativeStatus.overlayVisible ? "Hide Orb" : "Show Orb"}
+                    {nativeStatus.overlayVisible || nativeStatus.overlayServiceRunning
+                      ? "Hide Orb"
+                      : "Show Orb"}
                   </button>
                 )}
               </div>
@@ -477,31 +484,40 @@ export function PermissionsSection({ onNotify }: PermissionsSectionProps) {
                   </p>
                   <span
                     className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-medium ${
-                      nativeStatus?.wakeServiceRunning
+                      wakeDisplay.active
                         ? statusBadgeClass("granted")
                         : statusBadgeClass("prompt")
                     }`}
                   >
-                    {nativeStatus?.nativeBridgeAvailable
-                      ? nativeStatus.wakeServiceRunning
-                        ? nativeStatus.wakeModelInstalled
-                          ? "Active (Model Present)"
-                          : "Standby (No Model)"
-                        : "Stopped"
-                      : "Android APK only"}
+                    {wakeDisplay.label}
                   </span>
                 </div>
                 <p className="mt-0.5 text-[11px] text-[#525C6E] dark:text-[#94A3B8]">
                   {nativeStatus?.nativeBridgeAvailable
                     ? nativeStatus.wakeStatusMessage
-                    : "Local foreground standby service ready for offline hey_ankita.onnx model (no cloud audio uploads)."}
+                    : "Optional microphone standby service ready for a local hey_ankita.onnx model (independent of the floating orb)."}
                 </p>
+                {nativeStatus?.nativeBridgeAvailable &&
+                  !nativeStatus.recordAudioGranted &&
+                  !nativeStatus.wakeServiceRunning && (
+                    <p className="mt-1 text-[11px] text-[#525C6E] dark:text-[#94A3B8]">
+                      Allow Microphone above before starting wake-word standby.
+                    </p>
+                  )}
+                {nativeStatus?.nativeBridgeAvailable && nativeStatus.wakeLastError && (
+                  <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                    {nativeStatus.wakeLastError}
+                  </p>
+                )}
               </div>
             </div>
             {nativeStatus?.nativeBridgeAvailable && (
               <button
                 type="button"
-                disabled={busyControl === "wake"}
+                disabled={
+                  busyControl === "wake" ||
+                  (!nativeStatus.recordAudioGranted && !nativeStatus.wakeServiceRunning)
+                }
                 onClick={() => void handleToggleWakeService()}
                 className="inline-flex min-h-[34px] shrink-0 items-center rounded-lg bg-[#0F5C6E] px-3 text-xs font-semibold text-white hover:bg-[#0B4654] disabled:opacity-60 dark:bg-[#22D3EE] dark:text-[#05070D] dark:hover:bg-[#67E8F9]"
               >

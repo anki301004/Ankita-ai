@@ -18,16 +18,16 @@ import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 
 /**
- * Lean foreground microphone wake-word standby & floating voice orb service.
+ * Foreground microphone wake-word standby service.
  *
- * The React/Vite WebView already owns chat, /api/live voice streaming, TTS, and API Manager.
- * This service hosts only native Android capabilities:
- * - LocalPcm WakeWordEngine (honest model-pending status; zero cloud uploads)
- * - AudioFocusController
- * - FloatingVoiceOverlayController (SYSTEM_ALERT_WINDOW)
- *
- * Android 14/15 safety: verifies RECORD_AUDIO runtime permission BEFORE calling
- * startForeground(..., ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE).
+ * Isolation guarantees (Phase F):
+ * - Exclusively owns WakeWordEngine and AudioFocusController.
+ * - Does NOT own, show, or hide FloatingOverlayService.
+ * - Stopping WakeWordService NEVER hides an independently running overlay.
+ * - Android 14/15 safety: verifies RECORD_AUDIO runtime permission BEFORE calling
+ *   startForeground(..., ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE).
+ * - Honesty guarantee: detectionOperational is ALWAYS false until a real offline
+ *   ONNX Runtime / Sherpa-ONNX keyword inference adapter is bundled and active.
  */
 public class WakeWordService extends Service {
 
@@ -36,29 +36,31 @@ public class WakeWordService extends Service {
 
     public static final String ACTION_START = "com.ankita.studentaiassistant.WAKE_START";
     public static final String ACTION_STOP = "com.ankita.studentaiassistant.WAKE_STOP";
-    public static final String ACTION_SHOW_OVERLAY = "com.ankita.studentaiassistant.OVERLAY_SHOW";
-    public static final String ACTION_HIDE_OVERLAY = "com.ankita.studentaiassistant.OVERLAY_HIDE";
-    public static final String ACTION_TOGGLE_MUTE = "com.ankita.studentaiassistant.OVERLAY_TOGGLE_MUTE";
-    public static final String ACTION_TOGGLE_PAUSE = "com.ankita.studentaiassistant.OVERLAY_TOGGLE_PAUSE";
-    public static final String ACTION_EXPAND_OVERLAY = "com.ankita.studentaiassistant.OVERLAY_EXPAND";
-    public static final String ACTION_COLLAPSE_OVERLAY = "com.ankita.studentaiassistant.OVERLAY_COLLAPSE";
 
     public static final String EXTRA_WAKE_WORD_TRIGGER = "ankita_wake_word_trigger";
     public static final String EXTRA_WAKE_SOURCE = "ankita_wake_source";
+
+    public interface OperationCallback {
+        void onResult(boolean ok, String errorCode, String message);
+    }
 
     private static volatile WakeWordService activeInstance = null;
     private static volatile boolean running = false;
     private static volatile boolean muted = false;
     private static volatile boolean paused = false;
-    private static volatile boolean overlayVisible = false;
-    private static volatile boolean overlayExpanded = false;
     private static volatile String statusMessage = "Stopped";
+    private static volatile String lastError = null;
     private static volatile String engineState = WakeWordEngine.State.DISABLED.name();
     private static volatile boolean modelInstalled = false;
+    // Honest flag: LocalPcm WakeWordEngine currently does not include ONNX/Sherpa JNI inference.
+    private static volatile boolean detectionOperational = false;
+
+    private static final Object CALLBACK_LOCK = new Object();
+    private static OperationCallback pendingStartCallback = null;
+    private static OperationCallback pendingStopCallback = null;
 
     private WakeWordEngine wakeEngine;
     private AudioFocusController audioFocusController;
-    private FloatingVoiceOverlayController overlayController;
 
     public static boolean isRunning() {
         return running;
@@ -72,16 +74,12 @@ public class WakeWordService extends Service {
         return paused;
     }
 
-    public static boolean isOverlayVisible() {
-        return overlayVisible;
-    }
-
-    public static boolean isOverlayExpanded() {
-        return overlayExpanded;
-    }
-
     public static String getStatusMessage() {
         return statusMessage;
+    }
+
+    public static String getLastError() {
+        return lastError;
     }
 
     public static String getEngineState() {
@@ -92,11 +90,78 @@ public class WakeWordService extends Service {
         return modelInstalled;
     }
 
+    public static boolean isDetectionOperational() {
+        return running && modelInstalled && detectionOperational;
+    }
+
     public static boolean hasRecordAudioPermission(Context context) {
+        if (context == null) {
+            return false;
+        }
         return ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static void setPendingStartCallback(OperationCallback cb) {
+        synchronized (CALLBACK_LOCK) {
+            pendingStartCallback = cb;
+        }
+    }
+
+    public static void setPendingStopCallback(OperationCallback cb) {
+        synchronized (CALLBACK_LOCK) {
+            pendingStopCallback = cb;
+        }
+    }
+
+    private static void completePendingStart(boolean ok, String errorCode, String message) {
+        OperationCallback cb;
+        synchronized (CALLBACK_LOCK) {
+            cb = pendingStartCallback;
+            pendingStartCallback = null;
+        }
+        if (cb != null) {
+            cb.onResult(ok, errorCode, message);
+        }
+    }
+
+    private static void completePendingStop(boolean ok, String errorCode, String message) {
+        OperationCallback cb;
+        synchronized (CALLBACK_LOCK) {
+            cb = pendingStopCallback;
+            pendingStopCallback = null;
+        }
+        if (cb != null) {
+            cb.onResult(ok, errorCode, message);
+        }
+    }
+
+    /**
+     * Safe no-op sync invoked by FloatingOverlayService when mute/pause is toggled from the orb.
+     * NEVER starts WakeWordService if it is not already running.
+     */
+    public static void applyExternalMutePauseIfRunning(boolean nextMuted, boolean nextPaused) {
+        WakeWordService svc = activeInstance;
+        if (svc == null || !running) {
+            return;
+        }
+        muted = nextMuted;
+        paused = nextPaused;
+        if (svc.wakeEngine != null) {
+            svc.wakeEngine.setPaused(nextMuted || nextPaused);
+        }
+        if (nextMuted) {
+            statusMessage = "Microphone muted";
+        } else if (nextPaused) {
+            statusMessage = "Standby paused";
+        } else {
+            statusMessage = modelInstalled
+                ? "Model file detected (inference adapter pending)"
+                : "Standby awaiting offline wake-word model";
+        }
+        svc.notifyOverlayIfRunning();
     }
 
     @Override
@@ -107,6 +172,7 @@ public class WakeWordService extends Service {
 
         wakeEngine = new WakeWordEngine(this, WakeWordEngine.PREFERRED_WAKE_PHRASE);
         modelInstalled = wakeEngine.isModelInstalled();
+        detectionOperational = false;
 
         audioFocusController = new AudioFocusController(this, kind -> {
             if (kind == AudioFocusController.InterruptionKind.CALL_STARTED
@@ -116,52 +182,16 @@ public class WakeWordService extends Service {
                     wakeEngine.setPaused(true);
                 }
                 statusMessage = "Paused for call or other audio";
-                renderOverlay();
+                notifyOverlayIfRunning();
             } else if (kind == AudioFocusController.InterruptionKind.FOCUS_GAINED) {
                 if (!muted && running && wakeEngine != null) {
                     paused = false;
                     wakeEngine.setPaused(false);
-                    statusMessage = "Standby active";
-                    renderOverlay();
+                    statusMessage = modelInstalled
+                        ? "Model file detected (inference adapter pending)"
+                        : "Standby awaiting offline wake-word model";
+                    notifyOverlayIfRunning();
                 }
-            }
-        });
-
-        overlayController = new FloatingVoiceOverlayController(this, new FloatingVoiceOverlayController.Callbacks() {
-            @Override
-            public void onToggleMute() {
-                toggleMuteInternal();
-            }
-
-            @Override
-            public void onTogglePause() {
-                togglePauseInternal();
-            }
-
-            @Override
-            public void onOpenApp() {
-                launchMainActivity(false, "overlay_open");
-            }
-
-            @Override
-            public void onTriggerWake() {
-                launchMainActivity(true, "overlay_talk");
-            }
-
-            @Override
-            public void onHideOverlay() {
-                if (overlayController != null) {
-                    overlayController.hide();
-                }
-                if (!running) {
-                    stopSelf();
-                }
-            }
-
-            @Override
-            public void onVisibilityChanged(boolean visible, boolean expanded) {
-                overlayVisible = visible;
-                overlayExpanded = expanded;
             }
         });
     }
@@ -169,37 +199,9 @@ public class WakeWordService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : ACTION_START;
+
         if (ACTION_STOP.equals(action)) {
-            stopEverything();
-            return START_NOT_STICKY;
-        }
-        if (ACTION_HIDE_OVERLAY.equals(action)) {
-            if (overlayController != null) {
-                overlayController.hide();
-            }
-            if (!running) {
-                stopSelf();
-            }
-            return START_NOT_STICKY;
-        }
-        if (ACTION_TOGGLE_MUTE.equals(action)) {
-            toggleMuteInternal();
-            return START_NOT_STICKY;
-        }
-        if (ACTION_TOGGLE_PAUSE.equals(action)) {
-            togglePauseInternal();
-            return START_NOT_STICKY;
-        }
-        if (ACTION_EXPAND_OVERLAY.equals(action)) {
-            if (overlayController != null) {
-                overlayController.expandPanel();
-            }
-            return START_NOT_STICKY;
-        }
-        if (ACTION_COLLAPSE_OVERLAY.equals(action)) {
-            if (overlayController != null) {
-                overlayController.collapsePanel();
-            }
+            stopWakeOnly();
             return START_NOT_STICKY;
         }
 
@@ -207,23 +209,18 @@ public class WakeWordService extends Service {
         // BEFORE startForeground() is invoked.
         if (!hasRecordAudioPermission(this)) {
             engineState = WakeWordEngine.State.PERMISSION_DENIED.name();
-            statusMessage = "Microphone permission is required before starting the background voice service.";
+            lastError = "Microphone permission is required before starting the background wake-word service.";
+            statusMessage = lastError;
+            running = false;
+            detectionOperational = false;
+            completePendingStart(false, "MIC_PERMISSION_DENIED", lastError);
             stopSelf();
             return START_NOT_STICKY;
         }
 
         if (!ensureForegroundStarted()) {
+            completePendingStart(false, "FOREGROUND_START_FAILED", lastError != null ? lastError : "Could not start wake-word service.");
             stopSelf();
-            return START_NOT_STICKY;
-        }
-
-        if (ACTION_SHOW_OVERLAY.equals(action)) {
-            if (overlayController != null && overlayController.canDrawOverlay()) {
-                overlayController.show();
-                renderOverlay();
-            } else {
-                statusMessage = "Grant Display over other apps permission to show the floating orb.";
-            }
             return START_NOT_STICKY;
         }
 
@@ -233,16 +230,16 @@ public class WakeWordService extends Service {
 
     private void startStandbyInternal() {
         if (running) {
-            renderOverlay();
+            completePendingStart(true, "NONE", statusMessage);
+            notifyOverlayIfRunning();
             return;
         }
         running = true;
         muted = false;
         paused = false;
+        lastError = null;
+        detectionOperational = false;
 
-        if (overlayController != null && overlayController.canDrawOverlay()) {
-            overlayController.show();
-        }
         if (audioFocusController != null) {
             audioFocusController.requestSessionFocus();
         }
@@ -252,44 +249,32 @@ public class WakeWordService extends Service {
                 if (muted || paused) {
                     return;
                 }
-                launchMainActivity(true, "wake_word");
+                launchMainActivity("wake_word");
             },
             st -> {
                 engineState = st.state.name();
                 modelInstalled = st.modelInstalled;
+                // Keep detectionOperational false until real ONNX/Sherpa keyword inference is wired.
+                detectionOperational = false;
                 statusMessage = st.message;
                 updateNotification(
                     st.modelInstalled
-                        ? "Local standby for \"" + st.wakePhrase + "\""
-                        : "Standby ready (floating orb active)"
+                        ? "Standby (model detected, inference pending)"
+                        : "Standby awaiting offline wake-word model"
                 );
-                renderOverlay();
+                notifyOverlayIfRunning();
+                MainActivity.emitWebEvent(
+                    "ankita-device-status-changed",
+                    "{\"wakeServiceRunning\":" + running + ",\"wakeEngineState\":\"" + engineState + "\"}"
+                );
             }
         );
+
+        completePendingStart(true, "NONE", statusMessage);
     }
 
-    private void toggleMuteInternal() {
-        muted = !muted;
-        if (wakeEngine != null) {
-            wakeEngine.setPaused(muted || paused);
-        }
-        statusMessage = muted ? "Microphone muted" : "Standby ready";
-        renderOverlay();
-        MainActivity.emitWebEvent("ankita-overlay-state", "{\"muted\":" + muted + ",\"paused\":" + paused + "}");
-    }
-
-    private void togglePauseInternal() {
-        paused = !paused;
-        if (wakeEngine != null) {
-            wakeEngine.setPaused(muted || paused);
-        }
-        statusMessage = paused ? "Standby paused" : "Standby ready";
-        renderOverlay();
-        MainActivity.emitWebEvent("ankita-overlay-state", "{\"muted\":" + muted + ",\"paused\":" + paused + "}");
-    }
-
-    private void renderOverlay() {
-        if (overlayController == null) {
+    private void notifyOverlayIfRunning() {
+        if (!FloatingOverlayService.isServiceRunning()) {
             return;
         }
         FloatingVoiceOverlayController.OverlayState st;
@@ -300,40 +285,32 @@ public class WakeWordService extends Service {
         } else if (WakeWordEngine.State.PERMISSION_DENIED.name().equals(engineState)
             || WakeWordEngine.State.ERROR.name().equals(engineState)) {
             st = FloatingVoiceOverlayController.OverlayState.ERROR;
-        } else if (running) {
+        } else if (running && isDetectionOperational()) {
             st = FloatingVoiceOverlayController.OverlayState.LISTENING;
         } else {
             st = FloatingVoiceOverlayController.OverlayState.IDLE;
         }
-        overlayController.render(new FloatingVoiceOverlayController.Snapshot(
-            st,
-            statusMessage,
-            muted,
-            paused,
-            0f,
-            overlayVisible,
-            overlayExpanded
-        ));
+        FloatingOverlayService.updateWakeStatusIfRunning(st, statusMessage, muted, paused);
     }
 
-    private void launchMainActivity(boolean triggerWake, String source) {
+    private void launchMainActivity(String source) {
         Intent launch = new Intent(this, MainActivity.class);
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-        if (triggerWake) {
-            launch.putExtra(EXTRA_WAKE_WORD_TRIGGER, true);
-            launch.putExtra(EXTRA_WAKE_SOURCE, source);
-        }
+        launch.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        );
+        launch.putExtra(EXTRA_WAKE_WORD_TRIGGER, true);
+        launch.putExtra(EXTRA_WAKE_SOURCE, source);
         try {
             startActivity(launch);
         } catch (Exception ignored) {
         }
-        if (triggerWake) {
-            MainActivity.emitWebEvent("ankita-wake-word", "{\"source\":\"" + source + "\"}");
-        }
+        MainActivity.emitWebEvent("ankita-wake-word", "{\"source\":\"" + source + "\"}");
     }
 
     private boolean ensureForegroundStarted() {
-        Notification notification = buildNotification("ANKITA Student AI standby ready");
+        Notification notification = buildNotification("ANKITA microphone standby");
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
@@ -347,35 +324,51 @@ public class WakeWordService extends Service {
             return true;
         } catch (Exception e) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e instanceof ForegroundServiceStartNotAllowedException) {
-                statusMessage = "Android blocked background service start. Open ANKITA to start standby.";
+                lastError = "Android blocked background microphone service start. Open ANKITA and try again.";
             } else {
-                statusMessage = "Could not start foreground voice service: " + (e.getMessage() != null ? e.getMessage() : "error");
+                lastError = "Could not start foreground wake-word service: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
             }
+            statusMessage = lastError;
             engineState = WakeWordEngine.State.ERROR.name();
+            running = false;
             return false;
         }
     }
 
-    private void stopEverything() {
+    private void stopWakeOnly() {
         running = false;
         muted = false;
         paused = false;
+        detectionOperational = false;
         if (wakeEngine != null) {
             wakeEngine.stop();
         }
         if (audioFocusController != null) {
             audioFocusController.release();
         }
-        if (overlayController != null) {
-            overlayController.hide();
-        }
         engineState = WakeWordEngine.State.DISABLED.name();
         statusMessage = "Stopped";
+        // Intentionally do NOT hide FloatingOverlayService; only reset its wake display text if running.
+        FloatingOverlayService.clearWakeStatusIfRunning();
         try {
-            stopForeground(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N ? STOP_FOREGROUND_REMOVE : true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForegroundLegacy();
+            }
         } catch (Exception ignored) {
         }
+        completePendingStop(true, "NONE", "Stopped ANKITA wake-word standby service.");
+        MainActivity.emitWebEvent(
+            "ankita-device-status-changed",
+            "{\"wakeServiceRunning\":false,\"wakeEngineState\":\"DISABLED\"}"
+        );
         stopSelf();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void stopForegroundLegacy() {
+        stopForeground(true);
     }
 
     @Override
@@ -384,17 +377,18 @@ public class WakeWordService extends Service {
             activeInstance = null;
         }
         running = false;
+        detectionOperational = false;
         if (wakeEngine != null) {
             wakeEngine.stop();
         }
         if (audioFocusController != null) {
             audioFocusController.release();
         }
-        if (overlayController != null) {
-            overlayController.hide();
-        }
         engineState = WakeWordEngine.State.DISABLED.name();
         statusMessage = "Stopped";
+        FloatingOverlayService.clearWakeStatusIfRunning();
+        completePendingStop(true, "NONE", "Stopped ANKITA wake-word standby service.");
+        completePendingStart(false, "SERVICE_DESTROYED", "Wake-word service stopped before initialization completed.");
         super.onDestroy();
     }
 
@@ -411,10 +405,10 @@ public class WakeWordService extends Service {
             }
             NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID,
-                "ANKITA Background Voice Standby",
+                "ANKITA Background Wake Word Standby",
                 NotificationManager.IMPORTANCE_LOW
             );
-            channel.setDescription("Keeps local wake-word standby and floating voice orb responsive.");
+            channel.setDescription("Keeps local microphone wake-word standby active (no overlay ownership, no cloud audio uploads).");
             channel.setShowBadge(false);
             nm.createNotificationChannel(channel);
         }
@@ -435,7 +429,7 @@ public class WakeWordService extends Service {
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentTitle("ANKITA Student AI Assistant")
+            .setContentTitle("ANKITA Wake-Word Standby")
             .setContentText(text)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)

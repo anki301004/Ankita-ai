@@ -99,13 +99,13 @@ export const PROVIDER_CATALOG: readonly ProviderTemplate[] = Object.freeze([
     name: "Google Gemini",
     protocol: "gemini",
     defaultEndpoint: "https://generativelanguage.googleapis.com",
-    defaultModel: "gemini-helium",
-    suggestedModels: ["gemini-helium", "gemini-3.5-flash-lite"],
+    defaultModel: "gemini-3.5-flash-lite",
+    suggestedModels: ["gemini-3.5-flash-lite", "gemini-helium"],
     costClassification: "free_only",
     needsAccountId: false,
     supportsMultimodal: true,
     supportsTools: true,
-    freeAllowanceNote: "Free tier: gemini-helium (20 req/day) + gemini-3.5-flash-lite fallback",
+    freeAllowanceNote: "Free tier: gemini-3.5-flash-lite primary + gemini-helium (20 req/day) fallback",
     privacyNote: "Google AI Studio Free Tier policy applies.",
   },
   {
@@ -446,7 +446,7 @@ export interface TextExecutionResult {
 // Verified Free Model Allowlists & Paid Model Blocklists
 // ---------------------------------------------------------------------------
 const VERIFIED_FREE_MODELS: Record<string, string[]> = {
-  gemini: ["gemini-helium", "gemini-3.5-flash-lite"],
+  gemini: ["gemini-3.5-flash-lite", "gemini-helium"],
   groq: [
     "openai/gpt-oss-120b",
     "llama-3.3-70b-versatile",
@@ -1005,7 +1005,7 @@ export class ZeroCostApiManager {
         priority: 1,
         modelOverride: this.env.GEMINI_MODEL?.trim(),
         apiKeyEnvVar: "GEMINI_API_KEY",
-        fallbackModels: ["gemini-3.5-flash-lite"],
+        fallbackModels: ["gemini-helium"],
       },
       {
         id: "groq",
@@ -1374,6 +1374,106 @@ export class ZeroCostApiManager {
       keyId: chosen.id,
       source: chosen.source,
     };
+  }
+
+  public isGeminiModelCoolingDown(model: string): boolean {
+    const p = this.providers.get("gemini");
+    if (!p || !model) return false;
+    const now = this.nowImpl();
+    const until = p.modelCooldownUntil.get(model);
+    if (!until) return false;
+    if (until <= now) {
+      p.modelCooldownUntil.delete(model);
+      return false;
+    }
+    return true;
+  }
+
+  public recordGeminiModelFailure(
+    model: string,
+    err: unknown
+  ): {
+    recorded: boolean;
+    wasAlreadyCooling: boolean;
+    kind: ErrorKind;
+    cooldownMs: number;
+    label: string;
+  } {
+    const p = this.providers.get("gemini");
+    const knownSecrets = p ? this.getAllKnownSecrets(p) : this.getAllKnownSecrets();
+    const classified = classifyProviderError(err, knownSecrets);
+
+    // Never place models on cooldown for permanent client/auth/input errors.
+    if (
+      classified.kind === "auth_invalid" ||
+      classified.kind === "permission_denied" ||
+      classified.kind === "billing_required" ||
+      classified.httpStatus === 400 ||
+      classified.httpStatus === 422
+    ) {
+      return {
+        recorded: false,
+        wasAlreadyCooling: false,
+        kind: classified.kind,
+        cooldownMs: 0,
+        label: classified.kind,
+      };
+    }
+
+    let cooldownMs = 0;
+    let label = "";
+    if (classified.kind === "quota_exhausted") {
+      cooldownMs = 10 * 60 * 1000;
+      label = "daily quota exceeded";
+    } else if (classified.kind === "rate_limit") {
+      cooldownMs = 60 * 1000;
+      label = "temporary rate limit (429)";
+    } else if (classified.kind === "model_unavailable") {
+      cooldownMs = 15 * 60 * 1000;
+      label = "model unavailable (404)";
+    } else if (classified.kind === "timeout") {
+      cooldownMs = classified.cooldownMs; // 30s
+      label = "request timeout";
+    } else {
+      return {
+        recorded: false,
+        wasAlreadyCooling: false,
+        kind: classified.kind,
+        cooldownMs: 0,
+        label: classified.kind,
+      };
+    }
+
+    if (!p || !model) {
+      return {
+        recorded: false,
+        wasAlreadyCooling: false,
+        kind: classified.kind,
+        cooldownMs,
+        label,
+      };
+    }
+
+    const now = this.nowImpl();
+    const existingUntil = p.modelCooldownUntil.get(model) ?? 0;
+    const wasAlreadyCooling = existingUntil > now;
+    const nextUntil = now + cooldownMs;
+    // Never shorten an active longer cooldown (e.g. a 429 during an active 10m quota or 15m 404 cooldown).
+    if (nextUntil > existingUntil) {
+      p.modelCooldownUntil.set(model, nextUntil);
+    }
+    return {
+      recorded: true,
+      wasAlreadyCooling,
+      kind: classified.kind,
+      cooldownMs,
+      label,
+    };
+  }
+
+  public redactErrorText(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err);
+    return redactSecrets(raw, this.getAllKnownSecrets());
   }
 
   private resolveEndpoint(p: ProviderRecord): string {
@@ -2219,7 +2319,7 @@ export class ZeroCostApiManager {
               classified.kind === "permission_denied" ||
               classified.kind === "billing_required" ||
               classified.kind === "network" ||
-              classified.kind === "timeout" ||
+              (classified.kind === "timeout" && provider.kind !== "gemini") ||
               classified.kind === "server_transient";
 
             const targetNext =
@@ -2253,7 +2353,7 @@ export class ZeroCostApiManager {
             lastClassified.kind === "permission_denied" ||
             lastClassified.kind === "billing_required" ||
             lastClassified.kind === "network" ||
-            lastClassified.kind === "timeout" ||
+            (lastClassified.kind === "timeout" && provider.kind !== "gemini") ||
             lastClassified.kind === "server_transient")
         ) {
           break;

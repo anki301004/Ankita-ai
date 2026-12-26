@@ -582,7 +582,7 @@ test("18. Paid providers (OpenAI, Anthropic, Mistral) blocked under FREE_ONLY un
   );
 });
 
-test("19. Per-model cooldown skips exhausted gemini-helium immediately on subsequent requests", async () => {
+test("19. Per-model cooldown skips exhausted primary gemini-3.5-flash-lite immediately on subsequent requests", async () => {
   const modelsTried: string[] = [];
   const mgr = new ZeroCostApiManager({ env: fullEnv(), retryBaseDelayMs: 1 });
 
@@ -595,25 +595,86 @@ test("19. Per-model cooldown skips exhausted gemini-helium immediately on subseq
       onDelta: () => undefined,
       geminiExecutor: async ({ model, onDelta }) => {
         modelsTried.push(model);
-        if (model === "gemini-helium") {
+        if (model === "gemini-3.5-flash-lite") {
           throw Object.assign(
-            new Error("429 Rate limit exceeded for model gemini-helium (limit: 20 requests per day)"),
+            new Error("429 Rate limit exceeded for model gemini-3.5-flash-lite (limit: 20 requests per day)"),
             { httpStatus: 429 }
           );
         }
-        onDelta("OK from flash-lite");
+        onDelta("OK from gemini-helium");
         return { emittedAny: true };
       },
     });
 
   const first = await exec();
   assert.equal(first.ok, true);
-  assert.equal(first.model, "gemini-3.5-flash-lite");
-  assert.deepEqual(modelsTried, ["gemini-helium", "gemini-3.5-flash-lite"]);
+  assert.equal(first.model, "gemini-helium");
+  assert.deepEqual(modelsTried, ["gemini-3.5-flash-lite", "gemini-helium"]);
 
   modelsTried.length = 0;
   const second = await exec();
   assert.equal(second.ok, true);
-  assert.equal(second.model, "gemini-3.5-flash-lite");
-  assert.deepEqual(modelsTried, ["gemini-3.5-flash-lite"]);
+  assert.equal(second.model, "gemini-helium");
+  assert.deepEqual(modelsTried, ["gemini-helium"]);
+});
+
+test("20. Primary gemini-3.5-flash-lite timeout falls back to gemini-helium, then to additional provider", async () => {
+  // Case A: primary timeout -> automatic fallback to gemini-helium
+  const triedA: string[] = [];
+  const mgrA = new ZeroCostApiManager({ env: fullEnv(), retryBaseDelayMs: 1, maxTransientRetries: 0 });
+  const resA = await mgrA.executeStream({
+    taskType: "chat",
+    systemInstruction: "Sys",
+    messages: [{ role: "user", content: "Hello" }],
+    signal: new AbortController().signal,
+    onDelta: () => undefined,
+    geminiExecutor: async ({ model, onDelta }) => {
+      triedA.push(model);
+      if (model === "gemini-3.5-flash-lite") {
+        throw new Error("Gemini gemini-3.5-flash-lite timed out after 20s.");
+      }
+      onDelta("Fallback from helium");
+      return { emittedAny: true };
+    },
+  });
+  assert.equal(resA.ok, true);
+  assert.equal(resA.providerId, "gemini");
+  assert.equal(resA.model, "gemini-helium");
+  assert.deepEqual(triedA, ["gemini-3.5-flash-lite", "gemini-helium"]);
+
+  // Case B: both Gemini models fail -> falls back to next configured provider (groq)
+  const triedB: string[] = [];
+  let groqCalled = false;
+  const fakeFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("api.groq.com")) {
+      groqCalled = true;
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"OK from Groq"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { "Content-Type": "text/event-stream" } }
+      );
+    }
+    return new Response("Not found", { status: 404 });
+  };
+  const mgrB = new ZeroCostApiManager({
+    env: fullEnv(),
+    fetchImpl: fakeFetch,
+    retryBaseDelayMs: 1,
+    maxTransientRetries: 0,
+  });
+  const resB = await mgrB.executeStream({
+    taskType: "chat",
+    systemInstruction: "Sys",
+    messages: [{ role: "user", content: "Hello" }],
+    signal: new AbortController().signal,
+    onDelta: () => undefined,
+    geminiExecutor: async ({ model }) => {
+      triedB.push(model);
+      throw new Error(`Gemini ${model} timed out.`);
+    },
+  });
+  assert.equal(resB.ok, true);
+  assert.equal(groqCalled, true);
+  assert.equal(resB.providerId, "groq");
+  assert.deepEqual(triedB, ["gemini-3.5-flash-lite", "gemini-helium"]);
 });

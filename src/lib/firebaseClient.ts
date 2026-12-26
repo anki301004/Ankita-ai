@@ -57,8 +57,18 @@ interface EnvLike {
   VITE_FIREBASE_RECAPTCHA_SITE_KEY?: string;
 }
 
-interface NativeAppCheckPlugin {
-  getToken?: (options?: { forceRefresh?: boolean }) => Promise<{ token?: string }>;
+export interface NativeAppCheckStatus {
+  configured: boolean;
+  provider: "play_integrity" | "debug" | "none";
+}
+
+export interface NativeAppCheckPlugin {
+  isConfigured?: () => Promise<Partial<NativeAppCheckStatus>>;
+  getToken?: (options?: { forceRefresh?: boolean }) => Promise<{
+    token?: string;
+    expireTimeMillis?: number;
+    provider?: string;
+  }>;
 }
 
 let cachedApp: FirebaseApp | null = null;
@@ -103,7 +113,7 @@ export function getMissingFirebaseWebEnvKeys(env: EnvLike = readViteEnv()): stri
   return missing;
 }
 
-function getNativeAppCheckPlugin(): NativeAppCheckPlugin | null {
+export function getNativeAppCheckPlugin(): NativeAppCheckPlugin | null {
   if (typeof window === "undefined") return null;
   const cap = (window as unknown as {
     Capacitor?: { Plugins?: Record<string, NativeAppCheckPlugin | undefined> };
@@ -111,19 +121,52 @@ function getNativeAppCheckPlugin(): NativeAppCheckPlugin | null {
   return cap?.Plugins?.AnkitaAppCheck ?? null;
 }
 
-async function resolveOptionalAppCheckToken(forceRefresh = false): Promise<string | undefined> {
-  // Prefer native Android Play Integrity App Check plugin when installed later.
-  const nativePlugin = getNativeAppCheckPlugin();
-  if (nativePlugin?.getToken) {
-    try {
-      const res = await nativePlugin.getToken({ forceRefresh });
-      if (typeof res?.token === "string" && res.token.trim()) {
-        return res.token.trim();
-      }
-    } catch {
-      return undefined;
-    }
+export async function getNativeAppCheckStatus(
+  pluginOverride?: NativeAppCheckPlugin | null
+): Promise<NativeAppCheckStatus> {
+  const plugin = pluginOverride !== undefined ? pluginOverride : getNativeAppCheckPlugin();
+  if (!plugin) return { configured: false, provider: "none" };
+  if (!plugin.isConfigured) return { configured: Boolean(plugin.getToken), provider: "none" };
+  try {
+    const res = await plugin.isConfigured();
+    const provider =
+      res?.provider === "play_integrity" || res?.provider === "debug" ? res.provider : "none";
+    return { configured: Boolean(res?.configured), provider };
+  } catch {
+    return { configured: false, provider: "none" };
   }
+}
+
+/**
+ * Retrieves a real native Android App Check token from AnkitaAppCheckPlugin when
+ * registered and configured. Never fabricates tokens and never logs token values.
+ */
+export async function getNativeAppCheckToken(
+  forceRefresh = false,
+  pluginOverride?: NativeAppCheckPlugin | null
+): Promise<string | undefined> {
+  const plugin = pluginOverride !== undefined ? pluginOverride : getNativeAppCheckPlugin();
+  if (!plugin?.getToken) return undefined;
+  try {
+    if (plugin.isConfigured) {
+      const status = await plugin.isConfigured();
+      if (!status?.configured) return undefined;
+    }
+    const res = await plugin.getToken({ forceRefresh });
+    if (typeof res?.token === "string" && res.token.trim()) {
+      return res.token.trim();
+    }
+  } catch {
+    // Never log token retrieval exceptions that could expose provider details.
+    return undefined;
+  }
+  return undefined;
+}
+
+async function resolveOptionalAppCheckToken(forceRefresh = false): Promise<string | undefined> {
+  // Prefer native Android App Check plugin (Play Integrity on release builds).
+  const nativeToken = await getNativeAppCheckToken(forceRefresh);
+  if (nativeToken) return nativeToken;
 
   if (cachedAppCheck) {
     try {
@@ -135,6 +178,10 @@ async function resolveOptionalAppCheckToken(forceRefresh = false): Promise<strin
   }
 
   return undefined;
+}
+
+export async function refreshAppCheckToken(): Promise<string | undefined> {
+  return resolveOptionalAppCheckToken(true);
 }
 
 function ensureFirebaseAuthInstance(): Auth | null {

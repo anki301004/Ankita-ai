@@ -3,23 +3,49 @@
 // Optional Firebase Android + App Check (Play Integrity) Gradle hook.
 //
 // SAFETY:
-// - Does NOT run unless a REAL `google-services.json` downloaded from Firebase
-//   Console is placed at `student-ai-android/android/app/google-services.json`.
-// - Never fabricate google-services.json or ship debug providers in release builds.
-// - Release builds use Play Integrity strictly; debug builds use the debug provider.
+// - Does NOT add Firebase dependencies unless a REAL `google-services.json`
+//   downloaded from Firebase Console is placed at
+//   `student-ai-android/android/app/google-services.json`.
+// - Never fabricate google-services.json or ship debug providers in release APKs.
+// - Release builds compile ONLY PlayIntegrityAppCheckProviderFactory.
+// - Debug builds compile DebugAppCheckProviderFactory (debugImplementation only).
+// - Builds without google-services.json compile the fail-closed disabled bridge.
 //
-// Usage (after registering com.ankita.studentaiassistant in Firebase Console):
-//   Add `apply from: "../../android-overlay/firebase-appcheck.gradle"` to
-//   `student-ai-android/android/app/build.gradle`.
+// Usage:
+//   Applied automatically by `.github/workflows/build-student-ai-apk.yml`, or add
+//   `apply from: "../../android-overlay/firebase-appcheck.gradle"` at the bottom
+//   of `student-ai-android/android/app/build.gradle`.
 // ============================================================================
 
 def googleServicesFile = file("google-services.json")
 
 if (googleServicesFile.exists()) {
+    // Verify google-services.json references expected package identity before enabling
+    def gsText = googleServicesFile.getText("UTF-8")
+    if (!gsText.contains("com.ankita.studentaiassistant")) {
+        throw new GradleException(
+            "ANKITA Firebase: google-services.json does not include package com.ankita.studentaiassistant."
+        )
+    }
+
     apply plugin: "com.google.gms.google-services"
 
+    android {
+        sourceSets {
+            main {
+                java.srcDirs += ["src/ankitaAppCheckEnabled/main/java"]
+            }
+            release {
+                java.srcDirs += ["src/ankitaAppCheckEnabled/release/java"]
+            }
+            debug {
+                java.srcDirs += ["src/ankitaAppCheckEnabled/debug/java"]
+            }
+        }
+    }
+
     dependencies {
-        // Firebase Android BoM (keeps versions aligned)
+        // Firebase Android BoM (pins aligned official Firebase SDK versions)
         implementation platform("com.google.firebase:firebase-bom:33.10.0")
         implementation "com.google.firebase:firebase-auth"
         implementation "com.google.firebase:firebase-appcheck"
@@ -28,6 +54,14 @@ if (googleServicesFile.exists()) {
         releaseImplementation "com.google.firebase:firebase-appcheck-playintegrity"
         debugImplementation "com.google.firebase:firebase-appcheck-debug"
     }
+    logger.lifecycle("ANKITA Firebase: Enabled App Check (release=Play Integrity, debug=Debug provider).")
 } else {
-    logger.lifecycle("ANKITA Firebase: google-services.json not present; skipping Firebase/App Check plugin setup.")
+    android {
+        sourceSets {
+            main {
+                java.srcDirs += ["src/ankitaAppCheckDisabled/java"]
+            }
+        }
+    }
+    logger.lifecycle("ANKITA Firebase: google-services.json not present; using disabled fail-closed App Check bridge.")
 }

@@ -188,6 +188,7 @@ jobs:
             MainActivity.java \
             AnkitaPermissionsPlugin.java \
             AnkitaDevicePlugin.java \
+            AnkitaAppCheckPlugin.java \
             AccessibilityActionGuard.java \
             AudioFocusController.java \
             WakeWordEngine.java \
@@ -198,6 +199,45 @@ jobs:
             test -f "$JAVA_SRC_DIR/$java_file" || { echo "::error::Missing $JAVA_SRC_DIR/$java_file"; exit 1; }
             cp "$JAVA_SRC_DIR/$java_file" "$JAVA_DST_DIR/$java_file"
           done
+
+          # Copy variant-isolated Firebase App Check bridges (never fabricate google-services.json)
+          test -f android-overlay/firebase-appcheck.gradle
+          test -f android-overlay/appcheck-disabled/java/com/ankita/studentaiassistant/AnkitaAppCheckBridge.java
+          test -f android-overlay/appcheck-enabled/main/java/com/ankita/studentaiassistant/AnkitaAppCheckBridge.java
+          test -f android-overlay/appcheck-enabled/release/java/com/ankita/studentaiassistant/AnkitaAppCheckProviderFactory.java
+          test -f android-overlay/appcheck-enabled/debug/java/com/ankita/studentaiassistant/AnkitaAppCheckProviderFactory.java
+
+          # Security check: release App Check factory must never import debug provider
+          if grep -q 'DebugAppCheckProviderFactory\|firebase-appcheck-debug' \
+            android-overlay/appcheck-enabled/release/java/com/ankita/studentaiassistant/AnkitaAppCheckProviderFactory.java; then
+            echo "::error::Release App Check factory must never reference debug providers."
+            exit 1
+          fi
+
+          rm -rf android/app/src/ankitaAppCheckDisabled android/app/src/ankitaAppCheckEnabled
+          mkdir -p android/app/src/ankitaAppCheckDisabled android/app/src/ankitaAppCheckEnabled
+          cp -r android-overlay/appcheck-disabled/* android/app/src/ankitaAppCheckDisabled/
+          cp -r android-overlay/appcheck-enabled/* android/app/src/ankitaAppCheckEnabled/
+
+          # Apply optional Firebase App Check Gradle hook idempotently
+          if ! grep -q 'firebase-appcheck.gradle' android/app/build.gradle; then
+            printf '\napply from: "../../android-overlay/firebase-appcheck.gradle"\n' >> android/app/build.gradle
+          fi
+
+          # Add Google Services Gradle plugin classpath ONLY when a real google-services.json is present
+          if [ -f android/app/google-services.json ]; then
+            if ! grep -q 'com.google.gms:google-services' android/build.gradle; then
+              sed -i "0,/dependencies {/s//dependencies {\n        classpath 'com.google.gms:google-services:4.4.2'/" android/build.gradle
+            fi
+            echo "Detected real google-services.json; enabled Google Services classpath and Firebase App Check hook."
+          else
+            echo "No google-services.json present; Firebase App Check hook will compile disabled fail-closed bridge."
+          fi
+
+          grep -q 'registerPlugin(AnkitaAppCheckPlugin.class);' "$JAVA_DST_DIR/MainActivity.java" || {
+            echo "::error::MainActivity.java must register AnkitaAppCheckPlugin"
+            exit 1
+          }
 
           cp android-overlay/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           cp android-overlay/res/values/styles.xml android/app/src/main/res/values/styles.xml
@@ -224,7 +264,7 @@ jobs:
           grep -q 'GestureAccessibilityService' android/app/src/main/AndroidManifest.xml
           grep -q 'FloatingOverlayService' android/app/src/main/AndroidManifest.xml
           grep -q 'WakeWordService' android/app/src/main/AndroidManifest.xml
-          echo "Applied ANKITA adaptive launcher icons, dark system bar theme, manifest permissions, AnkitaPermissionsPlugin, AnkitaDevicePlugin, GestureAccessibilityService, FloatingOverlayService, and WakeWordService"
+          echo "Applied ANKITA adaptive launcher icons, dark system bar theme, manifest permissions, AnkitaPermissionsPlugin, AnkitaDevicePlugin, AnkitaAppCheckPlugin, GestureAccessibilityService, FloatingOverlayService, and WakeWordService"
 
       - name: Build Debug APK with Gradle
         working-directory: student-ai-android/android

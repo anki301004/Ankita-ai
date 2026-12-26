@@ -33,6 +33,7 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(AnkitaPermissionsPlugin.class);
         registerPlugin(AnkitaDevicePlugin.class);
+        registerPlugin(AnkitaAppCheckPlugin.class);
         super.onCreate(savedInstanceState);
         instanceRef = new WeakReference<>(this);
 

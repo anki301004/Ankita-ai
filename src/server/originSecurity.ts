@@ -5,6 +5,7 @@ export const ALLOWED_CORS_ORIGINS = new Set<string>([CAPACITOR_ANDROID_ORIGIN]);
 
 export interface OriginPolicyConfig {
   configuredAppOrigin: string | null;
+  pairedSharedOrigin: string | null;
   managedHostingProxy: boolean;
 }
 
@@ -41,14 +42,31 @@ export function getFirstHeaderValue(value: string | string[] | undefined): strin
   return raw.split(",")[0]?.trim() || "";
 }
 
+function derivePairedSharedOrigin(appOrigin: string | null, env: NodeJS.ProcessEnv): string | null {
+  const explicit = normalizeOrigin(env.SHARED_APP_URL);
+  if (explicit) return explicit;
+  if (!appOrigin) return null;
+  try {
+    const parsed = new URL(appOrigin);
+    if (parsed.protocol === "https:" && parsed.hostname.startsWith("ais-dev-") && parsed.hostname.endsWith(".run.app")) {
+      return `https://ais-pre-${parsed.hostname.slice("ais-dev-".length)}${parsed.port ? `:${parsed.port}` : ""}`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function createOriginPolicyConfig(env: NodeJS.ProcessEnv = process.env): OriginPolicyConfig {
   const managedHostingProxy = Boolean(
     env.K_SERVICE?.trim() ||
       env.RENDER?.trim() ||
       env.TRUST_PROXY?.trim().toLowerCase() === "true"
   );
+  const configuredAppOrigin = normalizeOrigin(env.APP_URL);
   return {
-    configuredAppOrigin: normalizeOrigin(env.APP_URL),
+    configuredAppOrigin,
+    pairedSharedOrigin: derivePairedSharedOrigin(configuredAppOrigin, env),
     managedHostingProxy,
   };
 }
@@ -130,7 +148,10 @@ export function evaluateOrigin(
     };
   }
 
-  if (config.configuredAppOrigin && normalizedOrigin === config.configuredAppOrigin) {
+  if (
+    (config.configuredAppOrigin && normalizedOrigin === config.configuredAppOrigin) ||
+    (config.pairedSharedOrigin && normalizedOrigin === config.pairedSharedOrigin)
+  ) {
     return {
       allowed: true,
       isCrossOriginAllowlisted: false,

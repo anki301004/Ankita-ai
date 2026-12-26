@@ -79,6 +79,25 @@ test("originSecurity grants cross-origin CORS exclusively to https://localhost",
   );
   assert.equal(httpLocal.allowed, false);
   assert.equal(httpLocal.isCrossOriginAllowlisted, false);
+
+  const aiStudioConfig = createOriginPolicyConfig({
+    APP_URL: "https://ais-dev-abc123.asia-southeast1.run.app",
+    K_SERVICE: "ankita-dev",
+  });
+  const pairedPre = evaluateOrigin(
+    makeReq({ origin: "https://ais-pre-abc123.asia-southeast1.run.app", host: "127.0.0.1:3000" }),
+    "https://ais-pre-abc123.asia-southeast1.run.app",
+    aiStudioConfig
+  );
+  assert.equal(pairedPre.allowed, true);
+  assert.equal(pairedPre.isCrossOriginAllowlisted, false);
+
+  const wrongPre = evaluateOrigin(
+    makeReq({ origin: "https://ais-pre-other999.asia-southeast1.run.app", host: "127.0.0.1:3000" }),
+    "https://ais-pre-other999.asia-southeast1.run.app",
+    aiStudioConfig
+  );
+  assert.equal(wrongPre.allowed, false);
 });
 
 test("originSecurity trusts X-Forwarded-Host only from trusted proxy peers or managed hosting", () => {

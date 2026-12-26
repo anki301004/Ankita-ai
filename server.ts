@@ -3,7 +3,6 @@ import express from "express";
 import fs from "fs";
 import http from "http";
 import path from "path";
-import zlib from "zlib";
 import { fileURLToPath } from "url";
 import {
   ActivityHandling,
@@ -31,11 +30,6 @@ import {
   evaluateOrigin,
   isAllowedWebSocketOrigin,
 } from "./src/server/originSecurity.ts";
-import {
-  APK_DOWNLOAD_FILENAME,
-  EXPECTED_ANKITA_PACKAGE_ID,
-  resolveVerifiedCompanionApk,
-} from "./src/lib/apkRelease.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2208,6 +2202,9 @@ app.post("/api/chat", async (req, res) => {
         }
       },
       geminiExecutor: async ({ model, apiKey, keyId, signal, onDelta }) => {
+        if (isModelCoolingDown(model)) {
+          throw new Error(`Model ${model} is temporarily cooling down; failing over.`);
+        }
         const client = getGeminiClientForKey(apiKey, keyId);
         const useTools = model === "gemini-helium" ? webTools : [];
         const thinkingForModel: "minimal" | "low" | "medium" | "high" =
@@ -2217,19 +2214,39 @@ app.post("/api/chat", async (req, res) => {
             ? "medium"
             : "minimal";
 
+        const GEMINI_FIRST_TOKEN_TIMEOUT_MS = model === "gemini-helium" ? 12_000 : 20_000;
+        let timerId: ReturnType<typeof setTimeout> | null = null;
+        let timedOut = false;
+        const rejectOnTimeout = new Promise<never>((_resolve, reject) => {
+          timerId = setTimeout(() => {
+            timedOut = true;
+            reject(new Error(`Gemini ${model} timed out after ${GEMINI_FIRST_TOKEN_TIMEOUT_MS / 1000}s.`));
+          }, GEMINI_FIRST_TOKEN_TIMEOUT_MS);
+        });
+        const clearWatchdog = () => {
+          if (timerId) {
+            clearTimeout(timerId);
+            timerId = null;
+          }
+        };
+
         let stream: Awaited<ReturnType<typeof ai.interactions.create>>;
         try {
-          stream = await client.interactions.create({
-            model,
-            input: inputSteps,
-            system_instruction: systemInstruction,
-            ...(useTools.length > 0 ? { tools: useTools } : {}),
-            generation_config: { thinking_level: thinkingForModel },
-            stream: true,
-            store: false,
-          });
+          stream = await Promise.race([
+            client.interactions.create({
+              model,
+              input: inputSteps,
+              system_instruction: systemInstruction,
+              ...(useTools.length > 0 ? { tools: useTools } : {}),
+              generation_config: { thinking_level: thinkingForModel },
+              stream: true,
+              store: false,
+            }),
+            rejectOnTimeout,
+          ]);
         } catch (err) {
-          if (isRateLimitError(err)) {
+          clearWatchdog();
+          if (timedOut || isRateLimitError(err)) {
             if (useTools.length > 0) recordSearchToolCooldown();
             recordModelCooldown(model, err);
           }
@@ -2238,15 +2255,23 @@ app.post("/api/chat", async (req, res) => {
 
         let collectedSources: GroundedSource[] = [];
         let emittedAny = false;
+        const iterator = stream[Symbol.asyncIterator]();
         try {
-          for await (const event of stream) {
-            if (signal.aborted) break;
+          while (!signal.aborted) {
+            const nextStep = emittedAny
+              ? await iterator.next()
+              : await Promise.race([iterator.next(), rejectOnTimeout]);
+            if (nextStep.done) break;
+            const event = nextStep.value;
             if (
               event.event_type === "step.delta" &&
               event.delta.type === "text" &&
               event.delta.text
             ) {
-              emittedAny = true;
+              if (!emittedAny) {
+                emittedAny = true;
+                clearWatchdog();
+              }
               onDelta(event.delta.text);
             } else if (event.event_type === "interaction.completed") {
               const extracted = extractUrlCitationsFromSteps(event.interaction?.steps);
@@ -2256,15 +2281,26 @@ app.post("/api/chat", async (req, res) => {
             }
           }
         } catch (err) {
+          clearWatchdog();
+          if (timedOut) {
+            if (useTools.length > 0) recordSearchToolCooldown();
+            recordModelCooldown(model, err);
+          }
           if (emittedAny) {
             throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
               partialStreamed: true,
             });
           }
           throw err;
+        } finally {
+          clearWatchdog();
+          if (timedOut) {
+            void iterator.return?.().catch(() => {});
+          }
         }
 
         if (!emittedAny && !signal.aborted) {
+          recordModelCooldown(model, new Error("Empty response from Gemini stream."));
           throw new Error("Empty response from Gemini stream.");
         }
         return { emittedAny, sources: collectedSources };
@@ -3733,254 +3769,6 @@ app.get("/api/bridge/status", (req, res) => {
     pending: ch ? ch.queue.length : 0,
     lastAck: ch?.lastAck ?? null,
   });
-});
-
-// Zero-dependency CRC32 & ZIP archive builder for downloading android-companion/
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let j = 0; j < 8; j++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function buildZipArchive(entries: Array<{ name: string; data: Buffer }>): Buffer {
-  const localParts: Buffer[] = [];
-  const centralParts: Buffer[] = [];
-  let offset = 0;
-
-  for (const entry of entries) {
-    const nameBuf = Buffer.from(entry.name, "utf8");
-    const raw = entry.data;
-    const compressed = zlib.deflateRawSync(raw, { level: 6 });
-    const checksum = crc32(raw);
-
-    const localHeader = Buffer.alloc(30);
-    localHeader.writeUInt32LE(0x04034b50, 0);
-    localHeader.writeUInt16LE(20, 4); // version needed
-    localHeader.writeUInt16LE(0x0800, 6); // UTF-8 flag
-    localHeader.writeUInt16LE(8, 8); // deflate
-    localHeader.writeUInt16LE(0, 10);
-    localHeader.writeUInt16LE(0, 12);
-    localHeader.writeUInt32LE(checksum, 14);
-    localHeader.writeUInt32LE(compressed.length, 18);
-    localHeader.writeUInt32LE(raw.length, 22);
-    localHeader.writeUInt16LE(nameBuf.length, 26);
-    localHeader.writeUInt16LE(0, 28);
-
-    localParts.push(localHeader, nameBuf, compressed);
-
-    const centralHeader = Buffer.alloc(46);
-    centralHeader.writeUInt32LE(0x02014b50, 0);
-    centralHeader.writeUInt16LE(20, 4); // version made by
-    centralHeader.writeUInt16LE(20, 6); // version needed
-    centralHeader.writeUInt16LE(0x0800, 8); // UTF-8 flag
-    centralHeader.writeUInt16LE(8, 10); // deflate
-    centralHeader.writeUInt16LE(0, 12);
-    centralHeader.writeUInt16LE(0, 14);
-    centralHeader.writeUInt32LE(checksum, 16);
-    centralHeader.writeUInt32LE(compressed.length, 20);
-    centralHeader.writeUInt32LE(raw.length, 24);
-    centralHeader.writeUInt16LE(nameBuf.length, 28);
-    centralHeader.writeUInt16LE(0, 30);
-    centralHeader.writeUInt16LE(0, 32);
-    centralHeader.writeUInt16LE(0, 34);
-    centralHeader.writeUInt16LE(0, 36);
-    centralHeader.writeUInt32LE(0, 38);
-    centralHeader.writeUInt32LE(offset, 42);
-
-    centralParts.push(centralHeader, nameBuf);
-    offset += localHeader.length + nameBuf.length + compressed.length;
-  }
-
-  const centralDir = Buffer.concat(centralParts);
-  const endRecord = Buffer.alloc(22);
-  endRecord.writeUInt32LE(0x06054b50, 0);
-  endRecord.writeUInt16LE(0, 4);
-  endRecord.writeUInt16LE(0, 6);
-  endRecord.writeUInt16LE(entries.length, 8);
-  endRecord.writeUInt16LE(entries.length, 10);
-  endRecord.writeUInt32LE(centralDir.length, 12);
-  endRecord.writeUInt32LE(offset, 16);
-  endRecord.writeUInt16LE(0, 20);
-
-  return Buffer.concat([...localParts, centralDir, endRecord]);
-}
-
-function collectCompanionFiles(
-  rootDir: string,
-  currentDir: string,
-  out: Array<{ name: string; data: Buffer }>
-) {
-  const SKIP_DIRS = new Set(["build", ".gradle", ".idea", "node_modules", ".git"]);
-  const items = fs.readdirSync(currentDir, { withFileTypes: true });
-  for (const item of items) {
-    if (item.isSymbolicLink()) continue;
-    const fullPath = path.join(currentDir, item.name);
-    if (item.isDirectory()) {
-      if (SKIP_DIRS.has(item.name)) continue;
-      collectCompanionFiles(rootDir, fullPath, out);
-    } else if (item.isFile()) {
-      const rel = path.relative(rootDir, fullPath).split(path.sep).join("/");
-      out.push({
-        name: `ankita-gesture-companion/${rel}`,
-        data: fs.readFileSync(fullPath),
-      });
-    }
-  }
-}
-
-function isValidZipBuffer(buf: Buffer): boolean {
-  if (buf.length < 22) return false;
-  const sig = buf.readUInt32LE(0);
-  if (sig !== 0x04034b50 && sig !== 0x06054b50) return false;
-  const searchStart = Math.max(0, buf.length - 65557);
-  for (let i = buf.length - 22; i >= searchStart; i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) return true;
-  }
-  return false;
-}
-
-app.get("/api/companion/download", (_req, res) => {
-  try {
-    const companionDir = path.resolve(__dirname, "android-companion");
-    if (!fs.existsSync(companionDir) || !fs.statSync(companionDir).isDirectory()) {
-      res.status(404).json({ error: "Android companion project folder not found." });
-      return;
-    }
-    const entries: Array<{ name: string; data: Buffer }> = [];
-    collectCompanionFiles(companionDir, companionDir, entries);
-    if (entries.length === 0) {
-      res.status(500).json({ error: "Android companion project folder is empty." });
-      return;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    const zipBuffer = buildZipArchive(entries);
-    if (!isValidZipBuffer(zipBuffer)) {
-      res.status(500).json({ error: "Generated ZIP archive failed integrity verification." });
-      return;
-    }
-    res.removeHeader("ETag");
-    res.setHeader("Content-Type", "application/zip");
-    res.setHeader(
-      "Content-Disposition",
-      "attachment; filename=\"ankita-gesture-companion.zip\"; filename*=UTF-8''ankita-gesture-companion.zip"
-    );
-    res.setHeader("Content-Length", String(zipBuffer.length));
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader(
-      "Cache-Control",
-      "no-store, no-cache, must-revalidate, private"
-    );
-    res.setHeader("Pragma", "no-cache");
-    res.setHeader("Expires", "0");
-    res.status(200).end(zipBuffer);
-  } catch (err) {
-    console.error("Companion ZIP download error:", err);
-    res.status(500).json({ error: "Could not package Android companion project." });
-  }
-});
-
-// Direct verified Android APK status & download (extracts app-debug.apk from GitHub Actions artifact
-// or optional local releases/app-debug.apk; never falls back to source ZIP or artifact ZIP).
-app.get("/api/companion/apk/status", async (req, res) => {
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
-  res.setHeader("Pragma", "no-cache");
-  res.setHeader("Expires", "0");
-  try {
-    const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
-    const resolved = await resolveVerifiedCompanionApk({
-      projectRoot: __dirname,
-      forceRefresh,
-    });
-    res.json(resolved.status);
-  } catch (err) {
-    console.error("Companion APK status error:", err);
-    res.status(500).json({
-      available: false,
-      verified: false,
-      status: "upstream_error",
-      packageId: null,
-      expectedPackageId: EXPECTED_ANKITA_PACKAGE_ID,
-      fileName: APK_DOWNLOAD_FILENAME,
-      sizeBytes: 0,
-      sha256: null,
-      source: "none",
-      runId: null,
-      runUrl: null,
-      buildConclusion: null,
-      updatedAt: null,
-      error: "Could not check APK release status.",
-    });
-  }
-});
-
-app.get("/api/companion/apk/download", async (req, res) => {
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
-  res.setHeader("Pragma", "no-cache");
-  res.setHeader("Expires", "0");
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  try {
-    const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
-    const resolved = await resolveVerifiedCompanionApk({
-      projectRoot: __dirname,
-      forceRefresh,
-    });
-    if (
-      !resolved.status.available ||
-      !resolved.status.verified ||
-      resolved.status.packageId !== EXPECTED_ANKITA_PACKAGE_ID ||
-      !resolved.apkBuffer
-    ) {
-      const httpCode =
-        resolved.status.status === "wrong_package" ||
-        resolved.status.status === "invalid_apk"
-          ? 409
-          : resolved.status.status === "build_in_progress"
-          ? 503
-          : 404;
-      res.status(httpCode).json({
-        error:
-          resolved.status.error ||
-          "Verified Android APK is not available yet. No source ZIP was sent.",
-        status: resolved.status.status,
-        runUrl: resolved.status.runUrl,
-      });
-      return;
-    }
-
-    const apkBuffer = resolved.apkBuffer;
-    res.removeHeader("ETag");
-    res.setHeader("Content-Type", "application/vnd.android.package-archive");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="${APK_DOWNLOAD_FILENAME}"; filename*=UTF-8''${APK_DOWNLOAD_FILENAME}`
-    );
-    res.setHeader("Content-Length", String(apkBuffer.length));
-    res.setHeader("X-Ankita-Package-Id", EXPECTED_ANKITA_PACKAGE_ID);
-    if (resolved.status.sha256) {
-      res.setHeader("X-Ankita-Apk-Sha256", resolved.status.sha256);
-    }
-    res.status(200).end(apkBuffer);
-  } catch (err) {
-    console.error("Companion APK download error:", err);
-    res.status(500).json({
-      error: "Could not serve verified Android APK.",
-      status: "upstream_error",
-    });
-  }
 });
 
 // ---------------------------------------------------------------------------

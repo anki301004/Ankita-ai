@@ -48,6 +48,7 @@ import { PipelineTraceBar } from "./PipelineTraceBar";
 import { AI_AGENTS, getAgentById, suggestAgentForMessage } from "../lib/agents";
 import { filterExtensions } from "../lib/extensions";
 import { extractOptionalNextPrompt, parseNextPrompt } from "../lib/nextPrompt";
+import { CURATED_VOICE_OPTIONS, DEFAULT_VOICE_ID } from "../lib/voiceCommands";
 import {
   MODE_META,
   type AgentId,
@@ -208,16 +209,8 @@ async function compressImageForMobile(
   });
 }
 
-const CHAT_VOICE_OPTIONS = [
-  { id: "Kore", label: "Kore (Warm)" },
-  { id: "Zephyr", label: "Zephyr (Bright)" },
-  { id: "Aoede", label: "Aoede (Calm)" },
-  { id: "Leda", label: "Leda (Soft)" },
-  { id: "Puck", label: "Puck (Lively)" },
-  { id: "Charon", label: "Charon (Deep)" },
-  { id: "Fenrir", label: "Fenrir (Bold)" },
-  { id: "Orus", label: "Orus (Steady)" },
-];
+const CHAT_VOICE_OPTIONS: Array<{ id: string; label: string }> =
+  CURATED_VOICE_OPTIONS.map(({ id, label }) => ({ id, label }));
 
 async function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -271,7 +264,7 @@ export function ChatView({
   onResponseStyleChange,
   neuralTtsEnabled = true,
   onToggleNeuralTts,
-  voiceName = "Kore",
+  voiceName = DEFAULT_VOICE_ID,
   onVoiceNameChange,
   onRegenerateLast,
   onEditResendMessage,
@@ -299,11 +292,27 @@ export function ChatView({
   const [isDragging, setIsDragging] = useState(false);
   const [editingUserMsgId, setEditingUserMsgId] = useState<string | null>(null);
   const [editingUserText, setEditingUserText] = useState("");
+  const [voiceOptions, setVoiceOptions] = useState(CHAT_VOICE_OPTIONS);
   const extensionSuggestions = filterExtensions(input);
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastDocsSignalRef = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    void apiFetch("/api/voices")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { voices?: Array<{ id: string; label: string }> } | null) => {
+        if (active && data?.voices && data.voices.length > 0) {
+          setVoiceOptions(data.voices);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (openDocsSignal > 0 && openDocsSignal !== lastDocsSignalRef.current) {
@@ -874,7 +883,7 @@ export function ChatView({
                   aria-label="Choose AI read-aloud voice"
                   className="rounded-lg border border-[#DDE2E8] bg-white px-2 py-1 text-xs font-medium text-[#141923] focus:outline-none dark:border-[#283140] dark:bg-[#151B23] dark:text-[#E8EEF5]"
                 >
-                  {CHAT_VOICE_OPTIONS.map((v) => (
+                  {voiceOptions.map((v) => (
                     <option key={v.id} value={v.id}>
                       {v.label}
                     </option>

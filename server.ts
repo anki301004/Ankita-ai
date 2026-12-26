@@ -42,6 +42,13 @@ import {
   evaluateOrigin,
   isAllowedWebSocketOrigin,
 } from "./src/server/originSecurity.ts";
+import {
+  CURATED_VOICE_OPTIONS,
+  DEFAULT_VOICE_ID,
+  buildTtsSpeechStyle,
+  detectSpokenLanguage,
+  type DetectedVoiceLang,
+} from "./src/lib/voiceCommands.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1065,16 +1072,12 @@ const ANKITA_LIVE_TOOLS_NON_BLOCKING: FunctionDeclaration[] = ANKITA_LIVE_TOOLS.
   behavior: Behavior.NON_BLOCKING,
 }));
 
-const CURATED_VOICES = [
-  { id: "Kore", label: "Kore (Warm)", gender: "female", language: "en-US" },
-  { id: "Zephyr", label: "Zephyr (Bright)", gender: "female", language: "en-US" },
-  { id: "Aoede", label: "Aoede (Calm)", gender: "female", language: "en-US" },
-  { id: "Leda", label: "Leda (Soft)", gender: "female", language: "en-US" },
-  { id: "Puck", label: "Puck (Lively)", gender: "male", language: "en-US" },
-  { id: "Charon", label: "Charon (Deep)", gender: "male", language: "en-US" },
-  { id: "Fenrir", label: "Fenrir (Bold)", gender: "male", language: "en-US" },
-  { id: "Orus", label: "Orus (Steady)", gender: "male", language: "en-US" },
-];
+const CURATED_VOICES = CURATED_VOICE_OPTIONS;
+
+const TTS_MODEL_CANDIDATES = [
+  "gemini-3.8-flash-lite-tts",
+  "gemini-3.8-flash-tts",
+] as const;
 
 const TRANSLATE_LANGUAGE_CODES = new Set([
   "en", "hi", "bn", "ta", "te", "mr", "gu", "pa", "ur", "es", "fr", "de", "ja", "ar",
@@ -1088,7 +1091,13 @@ const ALLOWED_VOICES = new Set(CURATED_VOICES.map((v) => v.id));
 
 let cachedVoices: {
   at: number;
-  voices: Array<{ id: string; label: string; gender?: string; language?: string }>;
+  voices: Array<{
+    id: string;
+    label: string;
+    gender?: string;
+    language?: string;
+    isIndian?: boolean;
+  }>;
 } | null = null;
 
 interface StudentProfile {
@@ -3117,25 +3126,64 @@ app.get("/api/voices", async (_req, res) => {
       res.json({ voices: CURATED_VOICES });
       return;
     }
-    const { voices = [] } = await gem.liveClient.voices.list({
-      type: ["prebuilt"],
-      page_size: 40,
-    });
-    const mapped = voices
-      .filter((v): v is typeof v & { id: string } => Boolean(v?.id && isValidVoiceId(v.id)))
-      .slice(0, 32)
-      .map((v) => ({
-        id: v.id,
-        label: v.display_name ? `${v.display_name}${v.accent ? ` (${v.accent})` : ""}` : v.id,
-        gender: v.gender || "",
-        language: v.language_code || "",
-      }));
-    const merged = [...CURATED_VOICES];
-    for (const v of mapped) {
+    const [enInRes, hiInRes] = await Promise.allSettled([
+      gem.liveClient.voices.list({
+        type: ["prebuilt"],
+        language_code: ["en-IN"],
+        gender: ["female"],
+        page_size: 100,
+      }),
+      gem.liveClient.voices.list({
+        type: ["prebuilt"],
+        language_code: ["hi-IN"],
+        gender: ["female"],
+        page_size: 100,
+      }),
+    ]);
+
+    const fetchedIndianFemale = [
+      ...(enInRes.status === "fulfilled" ? enInRes.value.voices ?? [] : []),
+      ...(hiInRes.status === "fulfilled" ? hiInRes.value.voices ?? [] : []),
+    ]
+      .filter((v): v is typeof v & { id: string } => {
+        if (!v?.id || !isValidVoiceId(v.id)) return false;
+        const gender = String(v.gender || "").toLowerCase();
+        return !gender || gender === "female";
+      })
+      .map((v) => {
+        const lang = String(v.language_code || "");
+        const accent = v.accent ? `${v.accent}` : lang || "India";
+        const display = v.display_name || v.id;
+        return {
+          id: v.id,
+          label: `${display} (${accent}, Female)`,
+          gender: "female",
+          language: lang,
+          isIndian: true,
+        };
+      });
+
+    const curatedIndian = CURATED_VOICES.filter((v) => v.isIndian);
+    const curatedOther = CURATED_VOICES.filter((v) => !v.isIndian);
+    const merged: Array<{
+      id: string;
+      label: string;
+      gender?: string;
+      language?: string;
+      isIndian?: boolean;
+    }> = [...curatedIndian];
+
+    for (const v of fetchedIndianFemale) {
       if (!merged.some((m) => m.id === v.id)) {
         merged.push(v);
       }
     }
+    for (const v of curatedOther) {
+      if (!merged.some((m) => m.id === v.id)) {
+        merged.push(v);
+      }
+    }
+
     cachedVoices = { at: Date.now(), voices: merged };
     res.json({ voices: merged });
   } catch {
@@ -3147,72 +3195,130 @@ app.post("/api/tts", async (req, res) => {
   try {
     const gem = resolveGeminiClients();
     if (!gem) {
-      res.status(apiManager.hasConfiguredGemini() ? 429 : 503).json({
-        error: apiManager.hasConfiguredGemini()
-          ? "Configured Gemini key is temporarily rate-limited."
-          : "Gemini API key is not configured.",
-      });
+      const hasKey = apiManager.hasConfiguredGemini();
+      if (hasKey) {
+        const body = req.body as { text?: string; voiceName?: string };
+        const cleanText = typeof body.text === "string" ? body.text.trim() : "";
+        const detectedLang: DetectedVoiceLang = detectSpokenLanguage(cleanText).bcp47;
+        const voice = isValidVoiceId(body.voiceName) ? body.voiceName.trim() : DEFAULT_VOICE_ID;
+        res.json({
+          fallback: "browser",
+          voice,
+          language: detectedLang,
+          reason: "quota_exhausted",
+          message: "Gemini TTS is temporarily rate-limited. Using Indian female device voice fallback.",
+        });
+        return;
+      }
+      res.status(503).json({ error: "Gemini API key is not configured." });
       return;
     }
-    const body = req.body as { text?: string; voiceName?: string; style?: string };
+
+    const body = req.body as {
+      text?: string;
+      voiceName?: string;
+      style?: string;
+      language?: string;
+    };
     const cleanText = typeof body.text === "string" ? body.text.trim().slice(0, 3200) : "";
     if (!cleanText) {
       res.status(400).json({ error: "Please provide text to speak." });
       return;
     }
-    const voice = isValidVoiceId(body.voiceName) ? body.voiceName.trim() : "Kore";
-    const style =
-      typeof body.style === "string" && body.style.trim()
-        ? body.style.trim().slice(0, 120)
-        : "Warm, natural, clear assistant speaking smoothly";
 
-    const ttsModel = "gemini-3.8-flash-lite-tts";
-    if (isModelCoolingDown(ttsModel)) {
-      res.json({ fallback: "browser", voice });
+    // Never silently fall back to Kore; preserve caller voice or default to en-in-podcaster-11.
+    const voice = isValidVoiceId(body.voiceName) ? body.voiceName.trim() : DEFAULT_VOICE_ID;
+    const detectedLang: DetectedVoiceLang =
+      body.language === "hi-IN" || body.language === "en-IN"
+        ? body.language
+        : detectSpokenLanguage(cleanText).bcp47;
+    const style = buildTtsSpeechStyle(detectedLang, body.style);
+
+    let sawQuotaOrCooldown = false;
+    let lastError: unknown = null;
+
+    for (const ttsModel of TTS_MODEL_CANDIDATES) {
+      if (isModelCoolingDown(ttsModel)) {
+        sawQuotaOrCooldown = true;
+        continue;
+      }
+      try {
+        const interaction = await gem.audioClient.interactions.create({
+          model: ttsModel,
+          input: [
+            {
+              type: "text",
+              text: cleanText,
+              annotations: [{ type: "speech_metadata", style }],
+            },
+          ],
+          response_format: { type: "audio" },
+          generation_config: {
+            speech_config: [{ language: detectedLang, voice }],
+          },
+          store: false,
+        });
+
+        const audio = interaction.output_audio;
+        if (audio?.data) {
+          res.json({
+            audioBase64: audio.data,
+            mimeType: audio.mime_type || "audio/wav",
+            voice,
+            language: detectedLang,
+            model: ttsModel,
+          });
+          return;
+        }
+        lastError = new Error(`TTS model ${ttsModel} returned empty audio`);
+      } catch (err) {
+        lastError = err;
+        const classified = classifyProviderError(err);
+        const status = classified.httpStatus;
+        if (status === 400 || status === 401 || status === 403 || status === 422) {
+          throw err;
+        }
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const lowerMsg = rawMsg.toLowerCase();
+        const isQuotaOrRate =
+          classified.kind === "quota_exhausted" ||
+          classified.kind === "rate_limit" ||
+          status === 429 ||
+          lowerMsg.includes("429") ||
+          lowerMsg.includes("rate limit") ||
+          lowerMsg.includes("quota") ||
+          lowerMsg.includes("resource_exhausted") ||
+          lowerMsg.includes("per day");
+        if (isQuotaOrRate) {
+          sawQuotaOrCooldown = true;
+        }
+        recordModelCooldown(ttsModel, err);
+      }
+    }
+
+    if (sawQuotaOrCooldown) {
+      res.json({
+        fallback: "browser",
+        voice,
+        language: detectedLang,
+        reason: "quota_exhausted",
+        message: "Gemini TTS daily quota reached. Using Indian female device voice fallback.",
+      });
       return;
     }
 
-    const interaction = await gem.audioClient.interactions.create({
-      model: ttsModel,
-      input: [
-        {
-          type: "text",
-          text: cleanText,
-          annotations: [{ type: "speech_metadata", style }],
-        },
-      ],
-      response_format: { type: "audio" },
-      generation_config: {
-        speech_config: [{ voice }],
-      },
-      store: false,
-    });
-
-    const audio = interaction.output_audio;
-    if (!audio?.data) {
-      res.json({ fallback: "browser", voice });
-      return;
+    if (lastError) {
+      console.error("TTS API error:", apiManager.redactErrorText(lastError));
     }
     res.json({
-      audioBase64: audio.data,
-      mimeType: audio.mime_type || "audio/wav",
+      fallback: "browser",
       voice,
+      language: detectedLang,
+      reason: "unavailable",
+      message: "Gemini TTS is temporarily unavailable. Using Indian female device voice fallback.",
     });
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    const lowerMsg = rawMsg.toLowerCase();
-    const isQuotaError =
-      lowerMsg.includes("429") ||
-      lowerMsg.includes("rate limit") ||
-      lowerMsg.includes("quota") ||
-      lowerMsg.includes("resource_exhausted") ||
-      lowerMsg.includes("per day");
-    if (isQuotaError) {
-      recordModelCooldown("gemini-3.8-flash-lite-tts", err);
-      res.json({ fallback: "browser" });
-      return;
-    }
-    console.error("TTS API error:", err instanceof Error ? err.message : "Unknown error");
+    console.error("TTS API error:", apiManager.redactErrorText(err));
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });
   }
@@ -4377,7 +4483,7 @@ async function startServer() {
           ? msg.voiceName.trim()
           : ALLOWED_VOICES.has(String(msg.voiceName))
           ? String(msg.voiceName)
-          : "Kore";
+          : DEFAULT_VOICE_ID;
         const { agentId: liveAgentId } = resolveAgentId(msg.activeAgent, "");
 
         initPayloadCache = {

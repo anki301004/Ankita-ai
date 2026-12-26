@@ -60,6 +60,7 @@ import {
 } from "./components/WakeAssistantOverlay";
 import { useWakeWord } from "./hooks/useWakeWord";
 import {
+  DEFAULT_VOICE_ID,
   detectSpokenLanguage,
   isVoiceStopCommand,
   selectPreferredSpeechVoice,
@@ -356,6 +357,7 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
+  const ttsQuotaNoticeAtRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
   const alarmsRef = useRef(alarms);
   const remindersRef = useRef(reminders);
@@ -777,7 +779,8 @@ export default function App() {
           signal: controller.signal,
           body: JSON.stringify({
             text: cleaned.slice(0, 2800),
-            voiceName: prefs.voiceName || "Kore",
+            voiceName: prefs.voiceName || DEFAULT_VOICE_ID,
+            language: detectSpokenLanguage(cleaned).bcp47,
           }),
         });
         if (!res.ok) throw new Error("TTS unavailable");
@@ -785,9 +788,21 @@ export default function App() {
           audioBase64?: string;
           mimeType?: string;
           fallback?: string;
+          reason?: string;
+          message?: string;
         };
         if (controller.signal.aborted) return;
         if (data.fallback === "browser" || !data.audioBase64) {
+          if (
+            data.reason === "quota_exhausted" &&
+            Date.now() - ttsQuotaNoticeAtRef.current > 60_000
+          ) {
+            ttsQuotaNoticeAtRef.current = Date.now();
+            showToast(
+              data.message ||
+                "Gemini TTS daily quota reached — using Indian female device voice."
+            );
+          }
           speakWithBrowserFallback(id, cleaned);
           return;
         }
@@ -4576,7 +4591,7 @@ export default function App() {
                   return { ...p, neuralTtsEnabled: next };
                 });
               }}
-              voiceName={prefs.voiceName || "Kore"}
+              voiceName={prefs.voiceName || DEFAULT_VOICE_ID}
               onVoiceNameChange={(voice) =>
                 setPrefs((p) => ({ ...p, voiceName: voice }))
               }
@@ -4930,7 +4945,7 @@ export default function App() {
           profile={profile}
           weakTopics={weakTopics}
           activeAgent={prefs.activeAgent || "general"}
-          initialVoiceName={prefs.voiceName || "Kore"}
+          initialVoiceName={prefs.voiceName || DEFAULT_VOICE_ID}
           initialStrictNoInterrupt={Boolean(prefs.strictNoInterrupt)}
           autoStart={voiceAutoStart}
           contactNames={contacts.map((c) =>

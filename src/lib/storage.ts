@@ -19,6 +19,7 @@ import type {
   WeakTopic,
 } from "../types";
 import { DEFAULT_APP_CONNECTORS, DEFAULT_AUTOMATIONS } from "./resources";
+import { DEFAULT_VOICE_ID } from "./voiceCommands";
 
 const KEYS = {
   profile: "ankita_profile_v1",
@@ -64,7 +65,7 @@ export const DEFAULT_PREFS: AppPreferences = {
   thinkingDepth: "auto",
   responseStyle: "balanced",
   neuralTtsEnabled: true,
-  voiceName: "Kore",
+  voiceName: DEFAULT_VOICE_ID,
   strictNoInterrupt: false,
   privateMode: false,
   sensitiveBlur: false,

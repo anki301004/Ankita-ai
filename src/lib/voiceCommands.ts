@@ -91,40 +91,161 @@ export function getFriendlyMicErrorMessage(err: unknown): string {
   return rawMessage || "Could not start the microphone. Check permissions and try again.";
 }
 
+export interface CuratedVoiceOption {
+  id: string;
+  label: string;
+  gender: "female" | "male";
+  language: string;
+  isIndian?: boolean;
+}
+
+export const DEFAULT_VOICE_ID = "en-in-podcaster-11";
+
+export const DEFAULT_TTS_STYLE =
+  "Natural, warm, friendly, and clear Indian female voice";
+
+export const INDIAN_FEMALE_CURATED_VOICES: CuratedVoiceOption[] = [
+  {
+    id: "en-in-podcaster-11",
+    label: "Ankita — Indian Female (Clear & Friendly)",
+    gender: "female",
+    language: "en-IN",
+    isIndian: true,
+  },
+  {
+    id: "en-in-assistant-3",
+    label: "Indian Female — Warm & Engaging",
+    gender: "female",
+    language: "en-IN",
+    isIndian: true,
+  },
+  {
+    id: "en-in-csagent-5",
+    label: "Indian Female — Friendly Medium",
+    gender: "female",
+    language: "en-IN",
+    isIndian: true,
+  },
+  {
+    id: "en-in-tutor-2",
+    label: "Indian Female — Study Tutor",
+    gender: "female",
+    language: "en-IN",
+    isIndian: true,
+  },
+];
+
+export const CURATED_VOICE_OPTIONS: CuratedVoiceOption[] = [
+  ...INDIAN_FEMALE_CURATED_VOICES,
+  { id: "Kore", label: "Kore (Warm, US)", gender: "female", language: "en-US" },
+  { id: "Zephyr", label: "Zephyr (Bright, US)", gender: "female", language: "en-US" },
+  { id: "Aoede", label: "Aoede (Calm, US)", gender: "female", language: "en-US" },
+  { id: "Leda", label: "Leda (Soft, US)", gender: "female", language: "en-US" },
+  { id: "Puck", label: "Puck (Lively, US)", gender: "male", language: "en-US" },
+  { id: "Charon", label: "Charon (Deep, US)", gender: "male", language: "en-US" },
+  { id: "Fenrir", label: "Fenrir (Bold, US)", gender: "male", language: "en-US" },
+  { id: "Orus", label: "Orus (Steady, US)", gender: "male", language: "en-US" },
+];
+
 /**
- * Picks the best device-native SpeechSynthesisVoice for Hindi/Hinglish/English,
- * preferring offline local voices when available so fallback works without cloud TTS.
+ * Builds the speech_metadata style instruction for Gemini TTS based on detected
+ * Hindi/Hinglish/English language while preserving caller-provided overrides.
+ */
+export function buildTtsSpeechStyle(
+  langTag: DetectedVoiceLang,
+  customStyle?: string
+): string {
+  const trimmed = typeof customStyle === "string" ? customStyle.trim().slice(0, 140) : "";
+  if (trimmed) return trimmed;
+  if (langTag === "hi-IN") {
+    return `${DEFAULT_TTS_STYLE} speaking natural conversational Hindi (India)`;
+  }
+  return `${DEFAULT_TTS_STYLE} speaking natural Indian English and Hinglish`;
+}
+
+const FEMALE_VOICE_NAME_RE =
+  /\bfemale\b|\b(heera|kalpana|swara|neerja|ananya|kavya|aditi|raveena|lekha|veena|priya|shruti|pooja|aishwarya|diya|isha|nisha|meera|samantha|karen|moira|tessa|zira|susan|aria|jenny|sonia|libby|sara|emma|clara|maya)\b|(?:en-in-x-en[ace]|hi-in-x-hi[ace])[-_]/i;
+
+const MALE_VOICE_NAME_RE =
+  /\bmale\b|\b(hemant|rishi|ravi|prabhat|madhur|vikram|karan|kabir|arjun|rahul|amit|rohan|suresh|raj|daniel|george|david|mark|alex|fred|oliver|thomas|guy|andrew|brian|christopher|puck|charon|fenrir|orus)\b|(?:en-in-x-en[bdf]|hi-in-x-hi[bdf])[-_]/i;
+
+function classifyVoiceGenderHint(
+  voice: Pick<SpeechSynthesisVoice, "name">
+): "female" | "male" | "unknown" {
+  const name = voice.name || "";
+  if (FEMALE_VOICE_NAME_RE.test(name)) return "female";
+  if (MALE_VOICE_NAME_RE.test(name)) return "male";
+  return "unknown";
+}
+
+function scoreBrowserVoice(
+  voice: SpeechSynthesisVoice,
+  langTag: DetectedVoiceLang
+): number {
+  const lang = (voice.lang || "").toLowerCase();
+  const targetLower = langTag.toLowerCase();
+  const targetPrefix = targetLower.split("-")[0];
+  const altIndianLower = targetLower === "hi-in" ? "en-in" : "hi-in";
+  const gender = classifyVoiceGenderHint(voice);
+
+  let score = 0;
+
+  // Locale tier (Indian locales strongly outrank foreign locales such as en-US)
+  if (lang === targetLower) {
+    score += 1000;
+  } else if (lang === altIndianLower) {
+    score += 650;
+  } else if (lang.startsWith(`${targetPrefix}-`) || lang === targetPrefix) {
+    score += 500;
+  } else if (lang.startsWith("en-")) {
+    score += 200;
+  } else if (voice.default) {
+    score += 50;
+  }
+
+  // Gender preference: strongly prefer female, avoid male when alternatives exist
+  if (gender === "female") {
+    score += 120;
+  } else if (gender === "unknown") {
+    score += 40;
+  } else {
+    score -= 150;
+  }
+
+  // Prefer offline local voices when locale & gender tier match
+  if (voice.localService) {
+    score += 25;
+  }
+
+  // Tie-break slightly on default marker
+  if (voice.default) {
+    score += 5;
+  }
+
+  return score;
+}
+
+/**
+ * Picks the best device-native SpeechSynthesisVoice for Hindi/Hinglish/English.
+ * Strongly prefers female hi-IN/en-IN voices (and offline local voices when tied)
+ * and avoids en-US or male voices whenever an Indian female/neutral option exists.
  */
 export function selectPreferredSpeechVoice(
   voices: SpeechSynthesisVoice[],
   langTag: DetectedVoiceLang
 ): SpeechSynthesisVoice | null {
   if (!voices.length) return null;
-  const targetLower = langTag.toLowerCase();
-  const targetPrefix = targetLower.split("-")[0];
 
-  const exactLocal = voices.find(
-    (v) => v.lang.toLowerCase() === targetLower && v.localService
-  );
-  if (exactLocal) return exactLocal;
+  let best: SpeechSynthesisVoice | null = null;
+  let bestScore = Number.NEGATIVE_INFINITY;
 
-  const exactAny = voices.find((v) => v.lang.toLowerCase() === targetLower);
-  if (exactAny) return exactAny;
-
-  const prefixLocal = voices.find(
-    (v) => v.lang.toLowerCase().startsWith(targetPrefix) && v.localService
-  );
-  if (prefixLocal) return prefixLocal;
-
-  const prefixAny = voices.find((v) =>
-    v.lang.toLowerCase().startsWith(targetPrefix)
-  );
-  if (prefixAny) return prefixAny;
-
-  if (targetPrefix === "en") {
-    const enIn = voices.find((v) => v.lang.toLowerCase().startsWith("en-"));
-    if (enIn) return enIn;
+  for (const voice of voices) {
+    const s = scoreBrowserVoice(voice, langTag);
+    if (s > bestScore) {
+      bestScore = s;
+      best = voice;
+    }
   }
 
-  return voices.find((v) => v.default) || voices[0] || null;
+  return best || voices.find((v) => v.default) || voices[0] || null;
 }

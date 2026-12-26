@@ -43,6 +43,8 @@ import {
 } from "../lib/nativeDevice";
 import { inferNextPrompt } from "../lib/nextPrompt";
 import {
+  CURATED_VOICE_OPTIONS,
+  DEFAULT_VOICE_ID,
   getFriendlyMicErrorMessage,
   isVoiceStopCommand,
 } from "../lib/voiceCommands";
@@ -114,16 +116,8 @@ type LiveThinkingOption = "minimal" | "low" | "medium" | "high";
 type VisionSource = "none" | "camera" | "screen";
 type ConnectionState = "idle" | "connecting" | "listening" | "speaking" | "error";
 
-const DEFAULT_VOICES = [
-  { id: "Kore", label: "Kore (Warm)" },
-  { id: "Zephyr", label: "Zephyr (Bright)" },
-  { id: "Aoede", label: "Aoede (Calm)" },
-  { id: "Leda", label: "Leda (Soft)" },
-  { id: "Puck", label: "Puck (Lively)" },
-  { id: "Charon", label: "Charon (Deep)" },
-  { id: "Fenrir", label: "Fenrir (Bold)" },
-  { id: "Orus", label: "Orus (Steady)" },
-];
+const DEFAULT_VOICES: Array<{ id: string; label: string }> =
+  CURATED_VOICE_OPTIONS.map(({ id, label }) => ({ id, label }));
 
 const TRANSLATE_LANGUAGES = [
   { code: "en", label: "English" },
@@ -155,7 +149,7 @@ export function VoiceAgentPanel({
   customTone = "balanced",
   activeGem = null,
   activeAgent = "general",
-  initialVoiceName = "Kore",
+  initialVoiceName = DEFAULT_VOICE_ID,
   initialStrictNoInterrupt = false,
   autoStart = false,
   bridgePairCode,
@@ -252,6 +246,12 @@ export function VoiceAgentPanel({
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [transcript.length, interimText]);
+
+  useEffect(() => {
+    if (status !== "listening" && status !== "speaking" && status !== "connecting") {
+      setVoiceName(initialVoiceName);
+    }
+  }, [initialVoiceName, status]);
 
   useEffect(() => {
     let active = true;
